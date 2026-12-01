@@ -1,0 +1,4 @@
+numpy
+rasterio
+# only for --roads-pbf (read roads from a Geofabrik .osm.pbf extract instead of Overpass)
+osmium

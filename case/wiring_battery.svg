@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 760" font-family="Tahoma, 'Noto Sans Thai', sans-serif">
+  <rect width="1040" height="760" fill="#121417"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#dddddd"/></marker>
+  </defs>
+  <text x="520" y="32" text-anchor="middle" font-size="20" font-weight="bold" fill="#f0f0f0">วงจรแบต v2: สวิตช์ฝั่ง 5V · ชาร์จผ่าน USB-C ของ CYD</text>
+  <text x="520" y="54" text-anchor="middle" font-size="12" fill="#aaaaaa">แดง = ไฟบวก · เทา = GND · ถอดหัว USB-C ของบอร์ดชาร์จออก (หรือปล่อยไว้ไม่ใช้)</text>
+
+  <!-- ===== Battery ===== -->
+  <rect x="40" y="320" width="120" height="150" rx="8" fill="#6fa8dc" stroke="#2f6aa3" stroke-width="2"/>
+  <text x="100" y="388" text-anchor="middle" font-size="15" font-weight="bold" fill="#0b2f55">แบต</text>
+  <text x="100" y="408" text-anchor="middle" font-size="12" fill="#0b2f55">503048 / 503450</text>
+  <text x="148" y="365" text-anchor="end" font-size="14" font-weight="bold" fill="#ff6b6b">+</text>
+  <text x="148" y="445" text-anchor="end" font-size="14" font-weight="bold" fill="#dddddd">−</text>
+
+  <!-- ===== Charger ===== -->
+  <rect x="220" y="150" width="190" height="320" rx="6" fill="#26292e" stroke="#777" stroke-width="2"/>
+  <text x="315" y="290" text-anchor="middle" font-size="14" font-weight="bold" fill="#fff">บอร์ดชาร์จ</text>
+  <text x="315" y="308" text-anchor="middle" font-size="11" fill="#bbb">TP4056 + ป้องกันแบต</text>
+  <text x="232" y="365" font-size="12" fill="#fff">B+</text>
+  <text x="232" y="445" font-size="12" fill="#fff">B−</text>
+  <text x="398" y="185" text-anchor="end" font-size="12" fill="#fff">IN+</text>
+  <text x="398" y="235" text-anchor="end" font-size="12" fill="#888">IN−</text>
+  <text x="398" y="365" text-anchor="end" font-size="12" fill="#fff">OUT+</text>
+  <text x="398" y="445" text-anchor="end" font-size="12" fill="#fff">OUT−</text>
+  <line x1="410" y1="230" x2="440" y2="230" stroke="#999" stroke-width="2" stroke-dasharray="4 3"/>
+  <text x="446" y="226" font-size="11" fill="#ff6b6b" font-weight="bold">IN− ไม่ต่อ</text>
+  <text x="446" y="242" font-size="10" fill="#aaaaaa">(ต่อแล้วจะข้ามวงจรป้องกันแบต)</text>
+
+  <!-- ===== Boost ===== -->
+  <rect x="480" y="320" width="140" height="150" rx="6" fill="#2f6a3a" stroke="#7fbf8f" stroke-width="2"/>
+  <text x="550" y="392" text-anchor="middle" font-size="14" font-weight="bold" fill="#fff">บอร์ดเพิ่มไฟ</text>
+  <text x="550" y="410" text-anchor="middle" font-size="11" fill="#cde">3.7V → 5V</text>
+  <text x="492" y="365" font-size="12" fill="#fff">IN+</text>
+  <text x="492" y="445" font-size="12" fill="#fff">IN−</text>
+  <text x="608" y="365" text-anchor="end" font-size="12" fill="#fff">OUT+</text>
+  <text x="608" y="445" text-anchor="end" font-size="12" fill="#fff">OUT−</text>
+
+  <!-- ===== Switch (on the 5V output) ===== -->
+  <circle cx="660" cy="360" r="5" fill="#dddddd"/>
+  <circle cx="715" cy="360" r="5" fill="#dddddd"/>
+  <line x1="660" y1="360" x2="710" y2="338" stroke="#dddddd" stroke-width="3"/>
+  <text x="688" y="325" text-anchor="middle" font-size="12" font-weight="bold" fill="#f0b429">สวิตช์</text>
+  <text x="688" y="308" text-anchor="middle" font-size="10" fill="#f0b429">(ย้ายมาฝั่ง 5V)</text>
+
+  <!-- ===== CYD ===== -->
+  <rect x="780" y="80" width="230" height="440" rx="10" fill="#3a3d42" stroke="#c8c8c8" stroke-width="2"/>
+  <text x="895" y="505" text-anchor="middle" font-size="16" font-weight="bold" fill="#fff">CYD</text>
+  <!-- USB-C -->
+  <rect x="930" y="125" width="80" height="44" rx="6" fill="#5a6270" stroke="#aaa"/>
+  <text x="970" y="152" text-anchor="middle" font-size="12" fill="#f0f0f0">USB-C</text>
+  <text x="970" y="190" text-anchor="middle" font-size="10" fill="#ccc">เสียบชาร์จ / แฟลช</text>
+  <!-- VBUS node, D1, 5V rail -->
+  <line x1="930" y1="147" x2="880" y2="147" stroke="#d62828" stroke-width="3"/>
+  <text x="905" y="140" text-anchor="middle" font-size="10" fill="#f99">VBUS</text>
+  <line x1="880" y1="147" x2="880" y2="215" stroke="#d62828" stroke-width="3"/>
+  <!-- diode symbol pointing down -->
+  <path d="M866,215 L894,215 L880,240 Z" fill="#dddddd" stroke="#eee" stroke-width="1"/>
+  <line x1="866" y1="241" x2="894" y2="241" stroke="#eee" stroke-width="3"/>
+  <text x="904" y="225" font-size="13" font-weight="bold" fill="#fff">D1</text>
+  <text x="904" y="210" font-size="10" fill="#f99">ขานี้ 5.0V</text>
+  <text x="904" y="256" font-size="10" fill="#f99">ขานี้ 4.48V</text>
+  <line x1="880" y1="242" x2="880" y2="390" stroke="#d62828" stroke-width="3"/>
+  <text x="888" y="320" font-size="10" fill="#f99">5V ของบอร์ด</text>
+  <!-- P1 -->
+  <rect x="780" y="370" width="80" height="100" fill="#2b2f36" stroke="#dddddd"/>
+  <text x="820" y="365" text-anchor="middle" font-size="11" fill="#ddd">P1</text>
+  <text x="792" y="395" font-size="12" fill="#dddddd">VIN</text>
+  <text x="792" y="455" font-size="12" fill="#dddddd">GND</text>
+  <line x1="860" y1="390" x2="880" y2="390" stroke="#d62828" stroke-width="3"/>
+
+  <!-- ===== Wires ===== -->
+  <g stroke-width="3" fill="none">
+    <line x1="160" y1="360" x2="220" y2="360" stroke="#d62828"/>
+    <line x1="160" y1="440" x2="220" y2="440" stroke="#c8c8c8"/>
+    <line x1="410" y1="360" x2="480" y2="360" stroke="#d62828"/>
+    <line x1="410" y1="440" x2="480" y2="440" stroke="#c8c8c8"/>
+    <line x1="620" y1="360" x2="660" y2="360" stroke="#d62828"/>
+    <polyline points="715,360 750,360 750,390 780,390" stroke="#d62828"/>
+    <polyline points="620,440 750,440 750,450 780,450" stroke="#c8c8c8"/>
+    <!-- VBUS tap (solder on D1 5.0V pad) to charger IN+ -->
+    <polyline points="880,180 760,180 760,110 560,110 560,180 410,180" stroke="#d62828"/>
+  </g>
+  <g fill="#dddddd">
+    <circle cx="220" cy="360" r="4"/><circle cx="220" cy="440" r="4"/>
+    <circle cx="410" cy="360" r="4"/><circle cx="410" cy="440" r="4"/><circle cx="410" cy="180" r="4"/>
+    <circle cx="480" cy="360" r="4"/><circle cx="480" cy="440" r="4"/>
+    <circle cx="620" cy="360" r="4"/><circle cx="620" cy="440" r="4"/>
+    <circle cx="780" cy="390" r="4"/><circle cx="780" cy="450" r="4"/>
+  </g>
+  <circle cx="880" cy="180" r="6" fill="#ffd400" stroke="#c8c8c8"/>
+  <text x="640" y="100" text-anchor="middle" font-size="12" fill="#ff6b6b" font-weight="bold">บัดกรีที่ขา D1 ฝั่ง 5.0V (ฝั่งไม่มีตัวอักษร) → IN+</text>
+  <text x="640" y="352" text-anchor="middle" font-size="11" fill="#ff6b6b">5V</text>
+
+  <!-- ===== Notes ===== -->
+  <rect x="40" y="540" width="960" height="200" rx="8" fill="#241f16" stroke="#e0a030"/>
+  <text x="60" y="568" font-size="14" font-weight="bold" fill="#ffb347">การทำงาน และข้อควรระวัง</text>
+  <text x="60" y="593" font-size="12" fill="#dddddd">• เสียบ USB-C ของ CYD: VBUS ชาร์จแบตผ่านบอร์ดชาร์จ และเลี้ยง CYD ผ่าน D1 · ถอด USB: แบต → บอร์ดเพิ่มไฟ → VIN (D1 กั้นไม่ให้ไฟย้อนไป USB)</text>
+  <text x="60" y="616" font-size="12" fill="#dddddd">• IN− ของบอร์ดชาร์จไม่ต้องต่อ: กราวด์ของการชาร์จจะวนผ่าน OUT− (ผ่านวงจรป้องกัน) · ถ้าต่อ IN− เข้า GND ของ CYD วงจรป้องกันแบตหมดจะถูกข้าม</text>
+  <text x="60" y="639" font-size="12" fill="#dddddd">• เช็กก่อน: วัดต่อเนื่อง (โหมดบี๊บ) IN− กับ B− ต้องบี๊บ · IN− กับ OUT− ต้องไม่บี๊บ (ถ้าผลไม่ตรงนี้ บอกผมก่อนต่อ)</text>
+  <text x="60" y="662" font-size="12" fill="#dddddd">• สาย IN+ ที่ขา D1 หยอดกาวร้อนยึด · ใช้สายเส้นเล็ก (AWG 26–28) พอ กระแสชาร์จ ~1A</text>
+  <text x="60" y="685" font-size="12" fill="#dddddd">• ชาร์จด้วยหัวชาร์จ 5V 2A ดีที่สุด · พอร์ตคอมอาจจ่ายไม่พอ (ชาร์จ 1A + CYD 0.2A) ตอนแฟลชให้ปิดสวิตช์แบต</text>
+  <text x="60" y="708" font-size="12" fill="#dddddd">• ชาร์จด้วยหัว C-to-C แล้วไม่มีไฟเข้า → ใช้สาย USB-A to C แทน · ปิดสวิตช์ตอนชาร์จ แบตจะเต็มเร็วกว่า</text>
+  <text x="60" y="731" font-size="12" fill="#f0b429">• สวิตช์อยู่ระหว่าง OUT+ บอร์ดเพิ่มไฟ กับ VIN: บอร์ดเพิ่มไฟเปิดรอก่อน แล้วค่อยต่อ CYD (เปิดพร้อมกันแล้วบอร์ดตัดไฟ) · ปิดสวิตช์ = บอร์ดดับเองเมื่อไม่มีโหลด</text>
+</svg>

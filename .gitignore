@@ -1,0 +1,26 @@
+# Arduino build output
+build/
+*.bin
+*.elf
+*.map
+
+# Python / Fusion script caches
+__pycache__/
+*.pyc
+
+# editor / OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Fusion archives: kept locally, not committed until checked. Their parts are zstd-compressed and could not be
+# scanned for Autodesk account metadata (STL files + CYD_Case_v10.py rebuild the models anyway)
+*.f3d
+
+# never commit ride logs or map tiles (personal location data / too large)
+track/
+*.gpx
+map/
+
+# prebuilt firmware for users
+!bin/*.bin

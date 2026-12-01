@@ -1,0 +1,2 @@
+# ESP32-2432S028R (CYD): ESP32 รุ่นแรก ไม่มี PSRAM
+default_fqbn: esp32:esp32:esp32:PartitionScheme=huge_app,FlashMode=dio,UploadSpeed=921600

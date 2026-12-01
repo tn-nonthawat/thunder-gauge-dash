@@ -1,0 +1,10 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "script",
+  "author": "",
+  "description": {
+    "": "Rebuild the CYD 2.8in case (v10) as editable Fusion features: front frame + rear shell."
+  },
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}
