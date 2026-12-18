@@ -85,7 +85,7 @@ void settingsLoad() {
   nightPct = constrain((int)prefs.getUChar("nbr", 20), 5, 100);
   dimIdx = min((int)prefs.getUChar("dim", 0), N_DIM - 1);
   offIdx = min((int)prefs.getUChar("off", 0), N_OFF - 1);
-  layoutIdx = min((int)prefs.getUChar("lay", 0), N_LAYOUTS - 1);
+  layoutIdx = min((int)prefs.getUChar("lay", 5), N_LAYOUTS - 1);   // PRO by default
   digitStyle = min((int)prefs.getUChar("dig", 0), N_DIGITS - 1);
   cardStyle = min((int)prefs.getUChar("crd", 0), N_CARDSTY - 1);
   cornerStyle = min((int)prefs.getUChar("cor", 0), N_CORNERS - 1);
@@ -97,7 +97,7 @@ void settingsLoad() {
 void settingsDefaults() {
   themeIdx = 0; nightThemeIdx = THEME_NIGHT; brightPct = 60; autoBright = 0;
   nightMode = 0; nightPct = 20; dimIdx = 0; offIdx = 0; vcomIdx = 7;
-  layoutIdx = 0; digitStyle = 0; cardStyle = 0; cornerStyle = 0; mapLayout = 2; mapHeadUp = 1;
+  layoutIdx = 5; digitStyle = 0; cardStyle = 0; cornerStyle = 0; mapLayout = 2; mapHeadUp = 1;
   applyTune();
 }
 

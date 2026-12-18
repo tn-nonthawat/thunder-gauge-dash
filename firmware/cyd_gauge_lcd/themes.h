@@ -62,7 +62,7 @@ const char *const DIGIT_STYLES[] = {"LCD", "CLEAN", "SPORT", "SMOOTH"};   // 7-s
 const char *const CARD_STYLES[] = {"FRAME", "FILLED", "OPEN", "BEVEL"};  // border / tinted fill + border / only a line under the title / cut corners
 const char *const CORNER_STYLES[] = {"ROUND", "SQUARE"};
 const int N_LAYOUTS = 7, N_DIGITS = 4, N_CARDSTY = 4, N_CORNERS = 2;
-int layoutIdx = 0, digitStyle = 0, cardStyle = 0, cornerStyle = 0;
+int layoutIdx = 5, digitStyle = 0, cardStyle = 0, cornerStyle = 0;
 const char *const MAP_LAYOUTS[] = {"FULL", "SPLIT", "PANEL"};   // MAP tab: map over the whole tab / map on top / map in the middle
 const int N_MAPLAY = 3;
 int mapLayout = 2;                                 // PANEL by default
