@@ -40,6 +40,14 @@
 #define TOUCH_RAW_LO   300
 #define TOUCH_RAW_HI   3800
 
+// ---- CYD battery (LiPo -> 1M / 1M divider -> IO35 on P3, 100 nF to GND) ----
+#define BATT_SENSE     1                     // 0 = no divider wired: no battery icon
+#define PIN_BATT       35                    // ADC1 (ADC2 pins do not work while ESP-NOW / Wi-Fi is on)
+#define BATT_DIV       2.0f                  // divider ratio (1M top, 1M bottom)
+#define BATT_CAL       1.00f                 // multiply to match a multimeter (V shown / V measured)
+#define BATT_WARN_PCT  20                    // icon red at this and below
+#define BATT_RUNTEST   0                     // battery runtime test: time + volts in the header, last runs at boot (0 = off)
+
 // ---- link to the gauge ----
 // 1 = ESP-NOW (needs the gauge firmware with espnow_link.h): no Wi-Fi login, keeps working while a phone uses
 //     Bluetooth. The screen takes packets only from the gauge whose Wi-Fi name is GAUGE_SSID.

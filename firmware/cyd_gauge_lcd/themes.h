@@ -65,5 +65,6 @@ const int N_LAYOUTS = 7, N_DIGITS = 4, N_CARDSTY = 4, N_CORNERS = 2;
 int layoutIdx = 0, digitStyle = 0, cardStyle = 0, cornerStyle = 0;
 const char *const MAP_LAYOUTS[] = {"FULL", "SPLIT", "PANEL"};   // MAP tab: map over the whole tab / map on top / map in the middle
 const int N_MAPLAY = 3;
-int mapLayout = 0;
+int mapLayout = 2;                                 // PANEL by default
+int mapHeadUp = 1;                                // MAP: 1 = turned so the way the bike goes is up, 0 = north up
 inline int RADI(int r) { return cornerStyle ? 0 : r; }

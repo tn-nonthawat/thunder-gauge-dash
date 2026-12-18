@@ -9,7 +9,8 @@
 #define TGL_VER     3            // 2: GPS speed added to TglLive, 3: GPS position and time
 #define TGL_CHANNEL 1            // Wi-Fi channel of the gauge AP; ESP-NOW only reaches boards on the same channel
 
-enum : uint8_t { TGL_LIVE = 1, TGL_DTC = 2, TGL_DTC_REQ = 3, TGL_GPS = 4 };
+enum : uint8_t { TGL_LIVE = 1, TGL_DTC = 2, TGL_DTC_REQ = 3, TGL_GPS = 4, TGL_POW = 5, TGL_POW_SET = 6,
+                 TGL_DTC_CLR = 7, TGL_DTC_CLR_RES = 8 };
 
 // name = FNV-1a hash of the gauge's Wi-Fi name, so a screen only listens to its own gauge
 struct __attribute__((packed)) TglHead { uint16_t magic; uint8_t ver, type; uint32_t name; };
@@ -53,6 +54,32 @@ struct __attribute__((packed)) TglGps {
   int32_t altCm;                 // altitude above sea level, cm
   uint8_t n;                     // entries in sat[]
   TglSat sat[TGL_SATS];
+};
+
+// gauge power settings, changed from the screen (SETTINGS > GAUGE). The gauge sends TGL_POW every 2 s and right
+// after a change; the screen sends the same struct as TGL_POW_SET (only eco / btAuto / apMin are used from it).
+// New types only: a gauge or screen without them ignores them, so TGL_VER stays 3.
+struct __attribute__((packed)) TglPow {
+  TglHead h;
+  uint8_t eco;                   // 1 = power save: CPU 80 MHz, loop naps 5 ms, the radio naps between packets
+  uint8_t btAuto;                // 1 = Bluetooth stops advertising 5 min after boot when no phone has used it
+  uint8_t apMin;                 // gauge Wi-Fi off after this many minutes with no phone on it; 0 = as before
+                                 // (stays on until a phone has used Bluetooth, then 10 min)
+  uint8_t cpuMhz;                // now (TGL_POW only)
+  uint8_t btOn, apOn;            // Bluetooth advertising or connected, gauge Wi-Fi on (TGL_POW only)
+  int8_t tempC;                  // chip temperature, -128 = unknown (TGL_POW only)
+};
+
+// clear fault codes from the screen (added 2026-12-18, owner's decision). The screen sends a bare TglHead with
+// TGL_DTC_CLR after the rider confirms; the gauge clears only with the engine stopped (rpm 0 in a fresh reading),
+// the same checks as POST /api/dtc/clear, answers TglClr, then sends the fault codes again (TglDtc).
+// New types only, so TGL_VER stays 3.
+enum : uint8_t { TGL_CLR_OK = 0, TGL_CLR_NO_ECU = 1, TGL_CLR_NO_RPM = 2, TGL_CLR_ENGINE_ON = 3, TGL_CLR_REFUSED = 4,
+                 TGL_CLR_SIM = 5 };
+struct __attribute__((packed)) TglClr {
+  TglHead h;
+  uint8_t res;                   // TGL_CLR_*
+  uint8_t mem;                   // TGL_CLR_REFUSED: the ECU memory (1-3) that was not cleared
 };
 
 static inline uint32_t tglName(const char *s) {

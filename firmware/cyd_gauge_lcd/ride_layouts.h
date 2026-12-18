@@ -14,6 +14,88 @@ static uint16_t barColor(float f, float redFrom, bool lit) {
   if (f >= redFrom) return lit ? C_RED : C_RED_OFF;
   return lit ? lerp565(C_SEG_LO, C_SEG_HI, f / min(1.0f, redFrom)) : C_OFF;
 }
+// ---- value cards the rider picks: tap a card on the Ride tab = the next value (not one already on another card).
+// Layouts with such cards: CIRCUIT (6), PRO (6), ANALOG (3), RACE (3). Saved per layout as "rv<layout>".
+// in order of importance (the order a tap goes through), as the phone's sensor tab
+enum { RV_RPM, RV_SPEED, RV_ECT, RV_BATT, RV_TPS, RV_O2, RV_TRIM, RV_INJ, RV_IGT, RV_MAP, RV_IAT, RV_TPSV, RV_ECTV, RV_N };
+const int RV_SLOTS = 6;
+uint8_t rideSel[7][RV_SLOTS] = {                        // first values: by importance, after what the layout already shows big
+  {RV_ECT, RV_BATT, RV_TPS, RV_O2, RV_TRIM, RV_INJ},     // 0 CIRCUIT (rpm and speed are big)
+  {RV_ECT, RV_BATT, RV_TPS, RV_O2, RV_TRIM, RV_INJ},     // 1 ANALOG (first 3)
+  {RV_ECT, RV_BATT, RV_TPS, RV_O2, RV_TRIM, RV_INJ},     // 2 MINIMAL (no cards)
+  {RV_SPEED, RV_ECT, RV_BATT, RV_O2, RV_TRIM, RV_INJ},   // 3 RACE (first 3; rpm big, TPS / INJ bars)
+  {RV_ECT, RV_BATT, RV_TPS, RV_O2, RV_TRIM, RV_INJ},     // 4 BARS (no cards)
+  {RV_ECT, RV_BATT, RV_TPS, RV_O2, RV_TRIM, RV_INJ},     // 5 PRO
+  {RV_ECT, RV_BATT, RV_TPS, RV_O2, RV_TRIM, RV_INJ}};    // 6 RETRO (no cards)
+const int RV_COUNT[7] = {6, 3, 0, 3, 0, 6, 0};
+struct RideBox { int16_t x, y, w, h; } rideBox[RV_SLOTS];  // where the open layout drew its cards (for taps)
+struct RideVal { char t[8]; const char *u; char v[12]; uint16_t c; bool deg; float bar; };
+static void rideVal(int id, RideVal &r) {
+  bool on = val.ecu;
+  static const char *const T[RV_N] = {"RPM", "KM/H", "ECT", "BATT", "TPS", "O2", "TRIM", "INJ", "IGT", "MAP", "IAT", "TPS V", "ECT V"};
+  static const char *const U[RV_N] = {"", "GPS", "C", "V", "%", "V", "%", "ms", "", "kPa", "C", "V", "V"};
+  snprintf(r.t, sizeof r.t, "%s", T[id]); r.u = U[id];
+  r.deg = id == RV_ECT || id == RV_IGT || id == RV_IAT; r.bar = -1;
+  bool ok = on;
+  float x = 0; const char *f = "%d";
+  switch (id) {
+    case RV_TPS: x = val.tps; r.bar = val.tps / 100; break;
+    case RV_ECT: x = val.eot; break;
+    case RV_BATT: ok = on && val.batt > 0; x = val.batt; f = "%.1f"; break;
+    case RV_INJ: x = val.inj; f = "%.2f"; break;
+    case RV_IGT: x = val.igt; break;
+    case RV_O2: ok = on && val.o2ok; x = val.o2; f = "%.2f"; break;
+    case RV_RPM: x = val.rpm; break;
+    case RV_SPEED: ok = !isnan(val.speed); x = val.speed; break;   // GPS: works with the ECU off
+    case RV_TRIM: ok = on && !isnan(val.trim); x = val.trim; f = "%.1f"; break;
+    case RV_MAP: ok = on && !isnan(val.map); x = val.map; break;
+    case RV_IAT: ok = on && !isnan(val.iat); x = val.iat; break;
+    case RV_TPSV: ok = on && !isnan(val.tpsV); x = val.tpsV; f = "%.2f"; break;
+    case RV_ECTV: ok = on && !isnan(val.ectV); x = val.ectV; f = "%.2f"; break;
+  }
+  if (!ok) { strcpy(r.v, "-"); r.c = C_OFF; r.bar = -1; return; }
+  if (f[1] == 'd') snprintf(r.v, sizeof r.v, f, (int)lroundf(x)); else snprintf(r.v, sizeof r.v, f, x);
+  r.c = id == RV_ECT ? ectColor(on) : id == RV_BATT ? battColor(on) : id == RV_RPM && val.rpm >= RPM_RED ? C_RED : C_AMBER;
+}
+static void rideSlot(int k, int x, int y, int w, int h, RideVal &r) {   // the value for card k, and remember where it is
+  rideBox[k] = {(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h};
+  rideVal(rideSel[layoutIdx][k], r);
+}
+void rideSelLoad() {
+  for (int l = 0; l < 7; l++) {
+    char key[6]; snprintf(key, sizeof key, "rv%d", l);
+    uint8_t t[RV_SLOTS];
+    if (prefs.getBytes(key, t, sizeof t) != sizeof t) continue;
+    bool good = true;
+    for (int i = 0; i < RV_SLOTS; i++) if (t[i] >= RV_N) good = false;
+    if (good) memcpy(rideSel[l], t, sizeof t);
+  }
+}
+bool rideTap(int x, int y) {
+  int n = RV_COUNT[layoutIdx];
+  if (page != 0) return false;
+  for (int k = 0; k < n; k++) {
+    const RideBox &b = rideBox[k];
+    if (x < b.x || x >= b.x + b.w || y < b.y || y >= b.y + b.h) continue;
+    uint8_t *sel = rideSel[layoutIdx], id = sel[k];
+    for (int step = 0; step < RV_N; step++) {
+      id = (id + 1) % RV_N;
+      bool used = false;
+      for (int i = 0; i < n; i++) if (i != k && sel[i] == id) used = true;
+      if (!used) break;
+    }
+    sel[k] = id;
+    char key[6]; snprintf(key, sizeof key, "rv%d", layoutIdx);
+    prefs.putBytes(key, sel, RV_SLOTS);
+    return true;
+  }
+  return false;
+}
+static const char *rideTitle(char *b, size_t n, const RideVal &r) {   // "ECT C" for the small cards with no unit line
+  if (r.u[0]) snprintf(b, n, "%s %s", r.t, r.u); else snprintf(b, n, "%s", r.t);
+  return b;
+}
+
 // small card: title on top, number right-aligned under it
 static void miniCard(int x, int y, int w, int h, const char *title, const char *v, uint16_t c) {
   card(x, y, w, h, title);
@@ -72,13 +154,13 @@ void rideAnalog() {
   tri(CX + c * (R - 6), CY + s * (R - 6), CX - s * 4 - c * 14, CY + c * 4 - s * 14, CX + s * 4 - c * 14, CY - c * 4 - s * 14, nc);
   FC(CX, CY, 9, C_BORD);
   FC(CX, CY, 5, C_BG);
-  // ECT, battery, throttle along the bottom
-  if (on) snprintf(b, sizeof b, "%3d", (int)lroundf(val.eot)); else strcpy(b, "  -");
-  miniCard(4, 240, 75, 48, "ECT C", b, ectColor(on));
-  if (on && val.batt > 0) snprintf(b, sizeof b, "%4.1f", val.batt); else strcpy(b, "  -");
-  miniCard(83, 240, 74, 48, "BATT V", b, battColor(on));
-  if (on) snprintf(b, sizeof b, "%3d", (int)lroundf(val.tps)); else strcpy(b, "  -");
-  miniCard(161, 240, 75, 48, "TPS %", b, on ? C_AMBER : C_OFF);
+  // three picked values along the bottom (ECT, battery, throttle at first): tap one to change it
+  const int MX[3] = {4, 83, 161}, MW[3] = {75, 74, 75};
+  for (int k = 0; k < 3; k++) {
+    RideVal r; char t[16];
+    rideSlot(k, MX[k], 240, MW[k], 48, r);
+    miniCard(MX[k], 240, MW[k], 48, rideTitle(t, sizeof t, r), r.v, r.c);
+  }
 }
 
 // ---- MINIMAL: huge speed, rpm under it, a thin rpm strip, two small values
@@ -118,13 +200,14 @@ void rideRace() {
   rpmText(b, sizeof b, on);
   seg7(b, 120, 74, 58, !on ? C_OFF : shift ? C_RED : C_AMBER, C_GHOST, 0);
   txt(u8g2_font_helvB08_tr, C_TITLE, "RPM", 120, 146, 0);
-  bool sp = !isnan(val.speed);
-  if (sp) snprintf(b, sizeof b, "%3d", (int)lroundf(val.speed)); else strcpy(b, " --");
-  miniCard(4, 154, 75, 58, "KM/H", b, sp ? C_AMBER : C_OFF);
-  if (on) snprintf(b, sizeof b, "%3d", (int)lroundf(val.eot)); else strcpy(b, "  -");
-  miniCard(83, 154, 74, 58, "ECT C", b, ectColor(on));
-  if (on && val.batt > 0) snprintf(b, sizeof b, "%4.1f", val.batt); else strcpy(b, "  -");
-  miniCard(161, 154, 75, 58, "BATT V", b, battColor(on));
+  {                                          // three picked values (speed, ECT, battery at first): tap one to change it
+    const int MX[3] = {4, 83, 161}, MW[3] = {75, 74, 75};
+    for (int k = 0; k < 3; k++) {
+      RideVal r; char t[16];
+      rideSlot(k, MX[k], 154, MW[k], 58, r);
+      miniCard(MX[k], 154, MW[k], 58, rideTitle(t, sizeof t, r), r.v, r.c);
+    }
+  }
   txt(u8g2_font_helvB08_tr, C_TITLE, "TPS", 8, 230, -1);
   if (on) { snprintf(b, sizeof b, "%d %%", (int)lroundf(val.tps)); txt(u8g2_font_helvB08_tr, C_AMBER, b, 232, 230, 1); }
   segBar(8, 234, 234, 14, 24, on ? val.tps / 100 : 0, C_SEG_LO, C_SEG_HI, C_OFF, false);
@@ -334,19 +417,13 @@ void ridePro() {
     }
   }
   // six cards
-  const int W = 76, H = 28, X[3] = {4, 82, 160}, Y[2] = {230, 261};
-  if (on) snprintf(b, sizeof b, "%d", (int)lroundf(val.tps)); else strcpy(b, "-");
-  proCard(X[0], Y[0], W, H, "TPS", "%", b, on ? C_AMBER : C_OFF, on ? val.tps / 100 : 0);
-  if (on) snprintf(b, sizeof b, "%d", (int)lroundf(val.eot)); else strcpy(b, "-");
-  proCard(X[1], Y[0], W, H, "ECT", "C", b, ectColor(on), -1);
-  if (on && val.batt > 0) snprintf(b, sizeof b, "%.1f", val.batt); else strcpy(b, "-");
-  proCard(X[2], Y[0], W, H, "BATT", "V", b, battColor(on), -1);
-  if (on) snprintf(b, sizeof b, "%.2f", val.inj); else strcpy(b, "-");
-  proCard(X[0], Y[1], W, H, "INJ", "ms", b, on ? C_AMBER : C_OFF, -1);
-  if (on) snprintf(b, sizeof b, "%d", (int)lroundf(val.igt)); else strcpy(b, "-");
-  proCard(X[1], Y[1], W, H, "IGT", "deg", b, on ? C_AMBER : C_OFF, -1);
-  if (on) snprintf(b, sizeof b, "%.2f", val.o2); else strcpy(b, "-");
-  proCard(X[2], Y[1], W, H, "O2", "V", b, on ? C_AMBER : C_OFF, -1);
+  const int W = 76, H = 28, X[3] = {4, 82, 160}, Y[2] = {230, 261};   // picked values: tap one to change it
+  for (int k = 0; k < 6; k++) {
+    RideVal r;
+    rideSlot(k, X[k % 3], Y[k / 3], W, H, r);
+    proCard(X[k % 3], Y[k / 3], W, H, r.t, r.u[0] ? r.u : r.deg ? "deg" : "", r.v, r.c, r.bar >= 0 ? r.bar : -1);
+  }
+  (void)on; (void)b;
 }
 
 // ---- CLASSIC (new): gradient rpm sweep, big rpm, speed box, live telemetry chart, six value rows
@@ -446,22 +523,19 @@ void rideCircuit() {
       }
     }
   }
-  // six values, 2 x 3 cards
+  // six picked values, 2 x 3 cards (TPS, ECT, BATT, INJ, IGT, O2 at first): tap one to change it
   const int CW = 108, CH = 36, X[2] = {14, 124}, Y[3] = {174, 212, 250};
-  if (on) snprintf(b, sizeof b, "%d", (int)lroundf(val.tps)); else strcpy(b, "-");
-  valBox(X[0], Y[0], CW, CH, "TPS", b, on ? C_AMBER : C_OFF, "%");
-  FR(X[0] + 9, Y[0] + CH - 4, CW - 22, 2, C_OFF);              // throttle bar along the bottom
-  if (on) FR(X[0] + 9, Y[0] + CH - 4, (int)((CW - 22) * constrain(val.tps / 100, 0.0f, 1.0f)), 2, C2_TPS);
-  if (on) snprintf(b, sizeof b, "%d", (int)lroundf(val.eot)); else strcpy(b, "-");
-  valBox(X[1], Y[0], CW, CH, "ECT", b, ectColor(on), "C", true);
-  if (on && val.batt > 0) snprintf(b, sizeof b, "%.1f", val.batt); else strcpy(b, "-");
-  valBox(X[0], Y[1], CW, CH, "BATT", b, battColor(on), "V");
-  if (on) snprintf(b, sizeof b, "%.2f", val.inj); else strcpy(b, "-");
-  valBox(X[1], Y[1], CW, CH, "INJ", b, on ? C_AMBER : C_OFF, "ms");
-  if (on) snprintf(b, sizeof b, "%d", (int)lroundf(val.igt)); else strcpy(b, "-");
-  valBox(X[0], Y[2], CW, CH, "IGT", b, on ? C_AMBER : C_OFF, "", true);
-  if (on) snprintf(b, sizeof b, "%.2f", val.o2); else strcpy(b, "-");
-  valBox(X[1], Y[2], CW, CH, "O2", b, on ? C_AMBER : C_OFF, "V");
+  for (int k = 0; k < 6; k++) {
+    RideVal r;
+    int x = X[k % 2], y = Y[k / 2];
+    rideSlot(k, x, y, CW, CH, r);
+    valBox(x, y, CW, CH, r.t, r.v, r.c, r.u, r.deg);
+    if (r.bar >= 0 || rideSel[0][k] == RV_TPS) {          // throttle bar along the bottom
+      FR(x + 9, y + CH - 4, CW - 22, 2, C_OFF);
+      if (r.bar >= 0) FR(x + 9, y + CH - 4, (int)((CW - 22) * constrain(r.bar, 0.0f, 1.0f)), 2, C2_TPS);
+    }
+  }
+  (void)on; (void)b;
 }
 
 void pageRide() {

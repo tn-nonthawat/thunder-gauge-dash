@@ -1,13 +1,14 @@
 #pragma once
-// GPS tab (included from cyd_gauge_lcd.ino after map_track.h): the GPS module on the gauge in detail.
+// GPS page, SETTINGS > GPS (included from cyd_gauge_lcd.ino after map_track.h): the GPS module on the gauge in detail.
 // Sky plot of the satellites (where they are, coloured by signal), fix / DOP / altitude / speed / heading / time /
 // position on the right, and a signal-strength bar per satellite at the bottom. Data: TglGps once a second plus
 // the fix fields of TglLive.
 // gpsInfo / gpsInfoAt are declared in the .ino next to the ESP-NOW receive buffers
 float maxKmh = 0;                                // top GPS speed since power-on
 bool gpsPosShown = true;                         // LAT / LON rows: tap them to hide or show (saved, "gpspos")
+const int PAGE_GPS = 9;
 const int GPS_POS_Y = 48 + 9 * 12;               // baseline of the LAT row (10th row of the numbers)
-bool gpsPosHit(int x, int y) { return page == 4 && x >= 124 && y >= GPS_POS_Y - 14 && y < GPS_POS_Y + 16; }
+bool gpsPosHit(int x, int y) { return page == PAGE_GPS && x >= 124 && y >= GPS_POS_Y - 14 && y < GPS_POS_Y + 16; }
 
 static uint16_t snrColor(const TglSat &t) {
   if (!t.snr) return C_OFF;                      // in view but not tracked

@@ -3,8 +3,8 @@
 // the gauge broadcasts the raw ECU table bytes after every reading and sends fault codes when asked, no Wi-Fi login.
 // LINK_ESPNOW 0 = the older way: join the gauge's Wi-Fi and poll /api/live and /api/dtc.
 // Either way the tables are decoded as the gauge page does (Thunder Gauge source/ecu_board.py).
-// Touch: tap a tab at the bottom to open it (taps elsewhere don't change the page), hold 0.8 s = simulation on/off,
-// tap the logo = SETTINGS page (theme, brightness, night mode, contrast, dim / off when idle).
+// Touch: tap a tab at the bottom to open it (taps elsewhere don't change the page),
+// the SETTINGS tab = a phone-style menu (screen, look, map, GPS, link, Wi-Fi, AI, system).
 // BOOT button (panel tuning against the milky TN black): short press = next VCOM setting, hold 1 s = next
 // backlight level. Both are saved and shown in the header for a few seconds.
 #include <WiFi.h>
@@ -12,6 +12,7 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include "tg_link_packet.h"
+#include "gauge_pair.h"     // GaugeCand: a gauge heard (pairing)
 #include <Arduino_GFX_Library.h>
 #include <U8g2lib.h>
 #include <Preferences.h>
@@ -30,7 +31,7 @@ public:
 };
 const int SW = 240, SH = 320, BAND = 80;
 const int HEAD_H = 36, TAB_Y = 292;
-const int N_TABS = 5, TAB_W = SW / N_TABS;   // RIDE / SENSORS / ANALYSIS / MAP / GPS
+const int N_TABS = 5, TAB_W = SW / N_TABS;   // RIDE / SENSORS / ANALYSIS / MAP / SETTINGS
 MovableCanvas *cv;
 Arduino_GFX *G;
 int OY = 0;
@@ -55,6 +56,7 @@ struct Values {
   float rpm = 0, tps = 0, eot = 0, inj = 0, igt = 0, batt = 0, o2 = 0;
   float tpsV = NAN, ectV = NAN;             // raw sensor volts
   float trim = NAN;                         // fuel trim %, only in closed loop with the engine running
+  float map = NAN, iat = NAN;               // intake pressure kPa / air temp C: bikes whose table has them (not the Wave 110i)
   float speed = NAN;                        // km/h from the gauge's GPS (NAN = no fix); simulated in demo
   int sats = 0; bool gpsSeen = false;       // satellites in use, GPS module heard
   bool fix = false; double lat = 0, lon = 0; float course = 0; uint32_t utc = 0, date = 0;   // GPS fix (map, track log)
@@ -119,29 +121,60 @@ portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
 TglLive rxLive; volatile bool rxLiveNew = false;
 TglDtc rxDtc; volatile bool rxDtcNew = false;
 TglGps rxGps; volatile bool rxGpsNew = false;
+TglPow rxPow; volatile bool rxPowNew = false;
+TglClr rxClr; volatile bool rxClrNew = false;    // the gauge's answer to "clear fault codes"
+int clrState = 0;                                // clear pop-up: 0 closed, 1 asking, 2 waiting for the gauge, 3 answer shown
+uint8_t clrRes = 0, clrMem = 0; uint32_t clrAt = 0;
+const uint8_t CLR_NO_LINK = 9;                   // clrRes: the gauge never answered (screen side only)
+TglPow gaugePow; uint32_t gaugePowAt = 0;        // the gauge's power settings and chip temperature (SETTINGS > GAUGE)
 volatile uint32_t rxCount = 0; volatile int rxRssi = 0;   // LINK page: packets from our gauge, last signal
 float rxRate = 0;                                         // packets per second
 TglGps gpsInfo;                                  // last TGL_GPS packet (GPS tab, gps_page.h)
 uint32_t gpsInfoAt = 0;                          // when it arrived (0 = never)
 uint8_t gaugeMac[6]; volatile bool gaugeKnown = false; bool gaugePeer = false;
 static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-const uint32_t MY_GAUGE = tglName(GAUGE_SSID);           // only packets from the gauge with this Wi-Fi name
+// PAIRING: the screen takes packets only from its own gauge, known by the hash of the gauge's Wi-Fi name (in every
+// packet). Not paired yet: it listens to every Thunder gauge around; one alone for 2 s is paired with at once,
+// two or more open the PAIR page to pick from. A gauge still on the factory name calls itself ThunderGauge-<the
+// end of its MAC>, so two gauges never share a name. SETTINGS > GAUGE > PAIRED GAUGE: the PAIR page again.
+const int PAGE_PAIR = 11;
+uint32_t myGauge = 0;                            // the paired gauge's name hash, 0 = not paired (prefs "gname")
+char myGaugeName[33] = "";                       // its Wi-Fi name as worked out from its MAC (prefs "gtxt")
+GaugeCand gCand[4]; int gCandN = 0;
+volatile uint32_t rxAll = 0;                    // link test (USB key P)              // gauges heard lately (onRecv adds, pairLoop drops old ones)
 static void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  rxAll++;                                       // link test: every ESP-NOW frame heard
   if (len < (int)sizeof(TglHead)) return;
   const TglHead *h = (const TglHead *)data;
-  if (h->magic != TGL_MAGIC || h->ver != TGL_VER || h->name != MY_GAUGE) return;
+  if (h->magic != TGL_MAGIC || h->ver != TGL_VER) return;
+  {                                              // every gauge around, for pairing
+    uint32_t t = millis();
+    portENTER_CRITICAL(&rxMux);
+    int i = 0;
+    while (i < gCandN && gCand[i].name != h->name) i++;
+    if (i == gCandN && gCandN < 4) { gCandN++; gCand[i].first = t; }
+    if (i < gCandN) { gCand[i].name = h->name; memcpy(gCand[i].mac, info->src_addr, 6); gCand[i].at = t; gCand[i].rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0; }
+    portEXIT_CRITICAL(&rxMux);
+  }
+  if (!myGauge || h->name != myGauge) return;
   portENTER_CRITICAL(&rxMux);
   rxCount++;
   if (info->rx_ctrl) rxRssi = info->rx_ctrl->rssi;
   if (h->type == TGL_LIVE && len >= (int)sizeof(TglLive)) { memcpy(&rxLive, data, sizeof rxLive); rxLiveNew = true; }
   else if (h->type == TGL_DTC && len >= (int)sizeof(TglDtc)) { memcpy(&rxDtc, data, sizeof rxDtc); rxDtcNew = true; }
   else if (h->type == TGL_GPS && len >= (int)sizeof(TglGps)) { memcpy(&rxGps, data, sizeof rxGps); rxGpsNew = true; }
-  if (!gaugeKnown) { memcpy(gaugeMac, info->src_addr, 6); gaugeKnown = true; }
+  else if (h->type == TGL_POW && len >= (int)sizeof(TglPow)) { memcpy(&rxPow, data, sizeof rxPow); rxPowNew = true; }
+  else if (h->type == TGL_DTC_CLR_RES && len >= (int)sizeof(TglClr)) { memcpy(&rxClr, data, sizeof rxClr); rxClrNew = true; }
+  if (!gaugeKnown || memcmp(gaugeMac, info->src_addr, 6)) { memcpy(gaugeMac, info->src_addr, 6); gaugeKnown = true; }   // it changes when the gauge's Wi-Fi goes on / off
   portEXIT_CRITICAL(&rxMux);
 }
 void espnowBegin() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
+  // the radio listens all the time: station mode's default modem sleep (WIFI_PS_MIN_MODEM) let only 0-4 of the
+  // gauge's ~35 packets per 10 s through after the first minute or two (tested 2026-12-10)
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
   esp_wifi_set_channel(TGL_CHANNEL, WIFI_SECOND_CHAN_NONE);
   if (esp_now_init() != ESP_OK) { Serial.println("ESP-NOW init failed"); return; }
   esp_now_register_recv_cb(onRecv);
@@ -176,6 +209,9 @@ void decode() {
     if (!ff(2)) v.tpsV = d[2] / 51.0f;            // 5 V / 255
     if (!ff(4)) v.ectV = d[4] / 51.0f;
     if (w17 && live.dn > 14) v.fastIdle = d[14];
+    // tables 0x10/0x11/0x60/0x61: byte 7 = IAT (C + 40), byte 9 = MAP kPa (as the phone page; FF = no sensor)
+    if (!ff(7) && d[7] >= 10 && d[7] <= 160) v.iat = (float)d[7] - 40;
+    if (!w17 && !ff(9) && d[9] > 0 && d[9] <= 110) v.map = d[9];
     // table 0x20: byte 0 = O2 (x/51 V, above 61 = sensor not ready), byte 1 = fuel trim, exactly 128 in open loop
     bool o = live.on >= 2;
     if (o && live.o[0] <= 61) { v.o2 = live.o[0] / 51.0f; v.o2ok = true; }
@@ -278,14 +314,23 @@ bool takeEspNow() {
   TglLive m; TglDtc dd; bool nl, nd, ng;
   portENTER_CRITICAL(&rxMux);
   ng = rxGpsNew; if (ng) { gpsInfo = rxGps; gpsInfoAt = millis(); rxGpsNew = false; }
+  bool np = rxPowNew; if (np) { gaugePow = rxPow; gaugePowAt = millis(); rxPowNew = false; }
   nl = rxLiveNew; if (nl) { m = rxLive; rxLiveNew = false; }
   nd = rxDtcNew; if (nd) { dd = rxDtc; rxDtcNew = false; }
+  TglClr cc; bool nc = rxClrNew; if (nc) { cc = rxClr; rxClrNew = false; }
   portEXIT_CRITICAL(&rxMux);
-  if (gaugeKnown && !gaugePeer) {                // answer the gauge directly from now on
+  if (nc && clrState == 2) { clrRes = cc.res; clrMem = cc.mem; clrState = 3; Serial.printf("clear codes: result %d\n", clrRes); }
+  if (np) { static uint32_t lastLog = 0; if (millis() - lastLog > 10000) { lastLog = millis(); Serial.printf("gauge power: eco %d, bt auto %d, wifi %d min, %d C, %d MHz\n", gaugePow.eco, gaugePow.btAuto, gaugePow.apMin, gaugePow.tempC, gaugePow.cpuMhz); } }
+  static uint8_t peerMac[6];
+  uint8_t gm[6]; bool gk;
+  portENTER_CRITICAL(&rxMux); gk = gaugeKnown; memcpy(gm, gaugeMac, 6); portEXIT_CRITICAL(&rxMux);
+  if (gk && (!gaugePeer || memcmp(peerMac, gm, 6))) {   // answer the gauge directly (again, at its new address)
+    if (gaugePeer) esp_now_del_peer(peerMac);
     esp_now_peer_info_t p = {};
-    memcpy(p.peer_addr, gaugeMac, 6); p.channel = 0; p.ifidx = WIFI_IF_STA; p.encrypt = false;
+    memcpy(p.peer_addr, gm, 6); p.channel = 0; p.ifidx = WIFI_IF_STA; p.encrypt = false;
     gaugePeer = esp_now_add_peer(&p) == ESP_OK;
-    Serial.printf("gauge %02X:%02X:%02X:%02X:%02X:%02X\n", gaugeMac[0], gaugeMac[1], gaugeMac[2], gaugeMac[3], gaugeMac[4], gaugeMac[5]);
+    memcpy(peerMac, gm, 6);
+    Serial.printf("gauge %02X:%02X:%02X:%02X:%02X:%02X\n", gm[0], gm[1], gm[2], gm[3], gm[4], gm[5]);
   }
   if (nd && !demo) {
     dtc.state = dd.ok ? 2 : 3;
@@ -304,12 +349,82 @@ bool takeEspNow() {
   live.latE7 = m.latE7; live.lonE7 = m.lonE7; live.course10 = m.course10; live.utc = m.utc; live.date = m.date;
   return true;
 }
+// SETTINGS > GAUGE: new power settings for the gauge (it answers with TGL_POW at once). Gauge settings only, never the ECU.
+bool gaugePowKnown() { return gaugePowAt && millis() - gaugePowAt < 15000; }   // sent every 2 s; long enough for a USB screen dump (~13 s)
+void gaugePowSend(uint8_t eco, uint8_t btAuto, uint8_t apMin) {
+#if LINK_ESPNOW
+  TglPow m = {};
+  m.h = {TGL_MAGIC, TGL_VER, TGL_POW_SET, myGauge};
+  m.eco = eco; m.btAuto = btAuto; m.apMin = apMin;
+  esp_now_send(gaugePeer ? gaugeMac : BCAST, (const uint8_t *)&m, sizeof m);
+  gaugePow.eco = eco; gaugePow.btAuto = btAuto; gaugePow.apMin = apMin;   // shown at once, the gauge's answer confirms
+#endif
+}
+// ---- pairing (see onRecv)
+#include <Preferences.h>
+extern Preferences prefs;
+// the gauge's Wi-Fi name from what it sends: ThunderGauge-<MAC end> (its station address, or the access point's,
+// which is one more), the old factory name, else "GAUGE <MAC end>" (a name its owner chose)
+void gaugeNameOf(const GaugeCand &c, char *out, size_t n) {
+  const uint8_t *m = c.mac;
+  for (int d = 0; d <= 1; d++) {
+    snprintf(out, n, "ThunderGauge-%02X%02X%02X", m[3], m[4], (uint8_t)(m[5] - d));
+    if (tglName(out) == c.name) return;
+  }
+  snprintf(out, n, "%s", GAUGE_SSID);
+  if (tglName(out) == c.name) return;
+  snprintf(out, n, "GAUGE %02X%02X%02X", m[3], m[4], m[5]);
+}
+void gaugePair(const GaugeCand &c) {
+  myGauge = c.name;
+  gaugeNameOf(c, myGaugeName, sizeof myGaugeName);
+  prefs.putUInt("gname", myGauge); prefs.putString("gtxt", myGaugeName);
+  portENTER_CRITICAL(&rxMux); gaugeKnown = false; portEXIT_CRITICAL(&rxMux);
+  gaugePowAt = 0; lastGood = 0;
+  Serial.printf("paired with %s (%08lX)\n", myGaugeName, (unsigned long)myGauge);
+}
+void pairLoad() {
+  myGauge = prefs.getUInt("gname", 0);
+  snprintf(myGaugeName, sizeof myGaugeName, "%s", prefs.getString("gtxt", "").c_str());
+  Serial.printf("gauge: %s\n", myGauge ? myGaugeName : "not paired yet");
+}
+// the gauges heard in the last 5 s (a copy), newest list for the PAIR page
+int gaugesNear(GaugeCand *out) {
+  uint32_t t = millis();
+  int n = 0;
+  portENTER_CRITICAL(&rxMux);
+  for (int i = 0; i < gCandN;) {
+    // signed: a packet that came in just after t is not 49 days old
+    if ((int32_t)(t - gCand[i].at) > 5000) { gCand[i] = gCand[--gCandN]; continue; }
+    out[n++] = gCand[i++];
+  }
+  portEXIT_CRITICAL(&rxMux);
+  return n;
+}
+void openPage(int p);
+void pairLoop() {                                // from loop(): pair on its own when one gauge alone is around
+  if (myGauge || demo) return;
+  static uint32_t lastAt = 0, askedAt = 0;
+  if (millis() - lastAt < 500) return;
+  lastAt = millis();
+  GaugeCand c[4];
+  int n = gaugesNear(c);
+  static uint32_t logAt = 0;
+  if (millis() - logAt > 5000) {
+    logAt = millis();
+    Serial.printf("pairing: %d gauge(s) heard", n);
+    for (int i = 0; i < n; i++) { char b[33]; gaugeNameOf(c[i], b, sizeof b); Serial.printf(", %s %d dBm", b, c[i].rssi); }
+    Serial.println();
+  }
+  if (n == 1 && millis() - c[0].first >= 2000) gaugePair(c[0]);
+  else if (n >= 2 && page != PAGE_PAIR && (!askedAt || millis() - askedAt > 60000)) { askedAt = millis(); openPage(PAGE_PAIR); }   // asks again a minute after being left
+}
 void fetchDtc() {
   dtc.at = millis();
   if (demo) { dtc.state = 2; dtc.nCur = dtc.nMem = 0; return; }
 #if LINK_ESPNOW
   // ask the gauge; the answer (TglDtc) arrives in takeEspNow(), loop() gives up after 12 s
-  TglHead h = {TGL_MAGIC, TGL_VER, TGL_DTC_REQ, MY_GAUGE};
+  TglHead h = {TGL_MAGIC, TGL_VER, TGL_DTC_REQ, myGauge};
   dtc.state = esp_now_send(gaugePeer ? gaugeMac : BCAST, (const uint8_t *)&h, sizeof h) == ESP_OK ? 1 : 3;
   return;
 #endif
@@ -548,43 +663,230 @@ void saveTune() {
   Serial.printf("panel: VCOM %d (C5 %02X %02X, C7 %02X), backlight %d\n", vcomIdx + 1, VCOMS[vcomIdx].h, VCOMS[vcomIdx].l, VCOMS[vcomIdx].off, brightPct);
 }
 
+// ------------------------------------------------------------------ CYD battery (IO35 divider)
+float battV = 0;                                 // smoothed battery voltage, 0 = not read yet
+int battPct = -1;                                // -1 = no battery seen (divider not wired / out of range)
+// curve from Dragon Radar (dragon_radar_cyd.ino BAT_CURVE): measured on a real run, 9.1 h from 4.10 V to 3.43 V;
+// 3.43 V taken as 5 %, 0 % at 3.35 V is a guess. TP4056 stops charging with the cell resting at ~4.10-4.15 V,
+// so 4.10 V and up counts as 100 %.
+static const float BAT_CURVE[][2] = {
+  {4.10f, 100}, {4.05f, 95}, {3.99f, 90}, {3.89f, 80}, {3.79f, 70},
+  {3.70f, 60},  {3.62f, 50}, {3.565f, 40}, {3.54f, 30}, {3.50f, 20},
+  {3.45f, 10},  {3.43f, 5},  {3.35f, 0},
+};
+int battPctOf(float v) {
+  const int n = sizeof(BAT_CURVE) / sizeof(BAT_CURVE[0]);
+  if (v >= BAT_CURVE[0][0]) return 100;
+  for (int i = 1; i < n; i++) {
+    if (v >= BAT_CURVE[i][0]) {
+      float t = (v - BAT_CURVE[i][0]) / (BAT_CURVE[i - 1][0] - BAT_CURVE[i][0]);
+      return (int)(BAT_CURVE[i][1] + t * (BAT_CURVE[i - 1][1] - BAT_CURVE[i][1]) + 0.5f);
+    }
+  }
+  return 0;
+}
+int battTest = -1;                               // USB tests (B): a made-up % to see the icon, -1 = off
+// The sense pin follows the battery slowly: after power-on it climbs for a minute or more (seen on 2026-12-13; 1M / 1M
+// with 100 nF should need 0.05 s, so the capacitor in this unit acts much larger). The climb is y(t) = Vf - A e^(-t/tau):
+// tau is learned once at a cold start and kept, then Vf is worked out from two readings a few seconds apart.
+float battRaw = 0, battTau = 0;                  // voltage at the divider now x 2; tau in s, 0 = not learned yet
+extern Preferences prefs;
+void battLoop(uint32_t now) {
+  if (battTest >= 0) { battPct = battTest; battV = 3.3f + 0.9f * battTest / 100; return; }
+#if BATT_SENSE
+  const int N = 12;                              // 6 s of readings, one every 0.5 s
+  static float y[N]; static uint32_t ts[N]; static uint32_t cnt = 0, at = 0, t0 = 0, stepAt = 0, saveAt = 0;
+  static bool cold = false, ready = false;
+  static float m[4] = {}, tauTry = 0; static int mk = 0, saved = -1;
+  if (cnt && now - at < 500) return;
+  at = now;
+  uint32_t mv = 0;
+  for (int i = 0; i < 32; i++) mv += analogReadMilliVolts(PIN_BATT);
+  battRaw = mv / 32.0f / 1000.0f * BATT_DIV * BATT_CAL;
+  if (!cnt) {                                    // first reading: low = the capacitor is empty, the power was really off
+    t0 = now; cold = battRaw < 2.6f;
+    battTau = prefs.getFloat("batTau", 0);
+    if (!(battTau >= 0 && battTau <= 150)) battTau = 0;
+    saved = prefs.getChar("batPct", -1);
+    if (saved >= 0 && saved <= 100) battPct = saved; else saved = -1;   // shown until the first good value
+    Serial.printf("batt start: %s, raw %.2fV, saved %d%%, tau %.1fs\n", cold ? "cold" : "warm", battRaw, saved, battTau);
+  }
+  y[cnt % N] = battRaw; ts[cnt % N] = now; cnt++;
+  float t = (now - t0) / 1000.0f;
+  if (cnt < N) return;
+  float yn = 0, yo = 0, tn = 0, to = 0;          // mean of the newest 4 and of the oldest 4 readings
+  for (int i = 0; i < 4; i++) {
+    int a = (cnt - 1 - i) % N, b = (cnt - N + i) % N;
+    yn += y[a] / 4; yo += y[b] / 4; tn += (ts[a] - t0) / 4000.0f; to += (ts[b] - t0) / 4000.0f;
+  }
+  // learn tau at a cold start: means at 10 s steps; the 4th one must land where the first 3 say
+  if (cold && mk < 4 && t >= 8 + mk * 10) {
+    m[mk++] = yn;
+    float d1 = m[1] - m[0], d2 = m[2] - m[1];
+    if (mk == 3 && d1 > 0.03f && d2 > 0.005f && d2 < d1 * 0.95f) {
+      tauTry = 10.0f / logf(d1 / d2);
+      if (battTau <= 0) battTau = tauTry;
+    }
+    if (mk == 4 && tauTry > 0) {
+      bool ok = fabsf(m[2] + d2 * d2 / d1 - m[3]) < 0.04f && tauTry <= 150;
+      Serial.printf("batt tau %.1fs (%.2f %.2f %.2f %.2f) %s\n", tauTry, m[0], m[1], m[2], m[3], ok ? "kept" : "not kept");
+      if (ok) { battTau = tauTry; prefs.putFloat("batTau", battTau); }
+    }
+  }
+  float rise = yn - yo, v = yn;
+  if (battTau > 0.5f && fabsf(rise) > 0.004f) v += rise / (expf((tn - to) / battTau) - 1);
+  v = constrain(v, yn - 0.6f, max(yn, 4.30f));
+  bool good = !cold || battTau > 0 || rise < 0.01f || t > 90;        // still climbing and tau unknown: wait
+  if (t < 60 && cold && cnt % 2 == 0) Serial.printf("batt t %.1f raw %.3f est %.3f tau %.1f\n", t, battRaw, v, battTau);
+  if (!good) return;
+  battV = battV <= 0 ? v : battV * 0.85f + v * 0.15f;
+  // nothing wired: the pin floats near 0 V (reads ~0.6 V); above 4.5 V the divider is not what BATT_DIV says.
+  // a flat cell (1.5 .. 3.35 V) still shows, as an empty red icon
+  if (battV < 1.5f || battV > 4.5f) { battPct = -1; ready = false; return; }
+  int p = battPctOf(battV);
+  // the charger lifts the voltage at once, the charge comes slowly: up at most 1 % per 40 s (1 A into ~1000 mAh),
+  // down 1 % per s. The first value after a real power-on is taken as it is (and follows freely for 30 s).
+  static uint32_t readyAt = 0; static bool follow = false;
+  if (!ready) { ready = true; readyAt = now; stepAt = now; follow = cold || battPct < 0; }
+  if (battPct < 0 || (follow && now - readyAt < 30000)) { battPct = p; stepAt = now; }
+  else if (p > battPct + 1) { if (now - stepAt >= 40000) { battPct++; stepAt = now; } }
+  else if (p < battPct - 1) { if (now - stepAt >= 1000) { battPct--; stepAt = now; } }
+  if (battPct != saved && now - saveAt >= 30000 && now - readyAt > 30000) { saved = battPct; saveAt = now; prefs.putChar("batPct", saved); }
+#endif
+}
+// battery runtime test (BATT_RUNTEST): every minute the time since power-on and the battery volts are saved
+// (Preferences "brun"), so the value from just before the battery ran flat survives. At the next power-on that
+// run moves into a list of the last 3 runs (runs under 1 min are not kept), shown in the header for a while and
+// printed on USB.
+#if BATT_RUNTEST
+Preferences runPrefs;
+struct RunRec { uint32_t sec; uint16_t v0, v1; };    // seconds on, volts x 1000 at the start / at the last save
+RunRec runLast[3] = {};
+uint16_t runV0 = 0;
+const uint32_t RUN_SHOW_MS = 15000;                  // the last run shown in the header after power-on
+void runPrint() {
+  for (int i = 0; i < 3; i++) if (runLast[i].sec)
+    Serial.printf("batt run %d: %lu:%02lu:%02lu  %.2fV -> %.2fV\n", i + 1, (unsigned long)(runLast[i].sec / 3600),
+                  (unsigned long)(runLast[i].sec / 60 % 60), (unsigned long)(runLast[i].sec % 60), runLast[i].v0 / 1000.0f, runLast[i].v1 / 1000.0f);
+}
+void runBegin() {
+  runPrefs.begin("brun", false);
+  runPrefs.getBytes("hist", runLast, sizeof runLast);
+  RunRec cur = {};
+  if (runPrefs.getBytes("cur", &cur, sizeof cur) == sizeof cur && cur.sec >= 60) {
+    memmove(&runLast[1], &runLast[0], 2 * sizeof(RunRec));
+    runLast[0] = cur;
+    runPrefs.putBytes("hist", runLast, sizeof runLast);
+  }
+  runPrefs.remove("cur");
+  runPrint();
+}
+void runLoop(uint32_t now) {
+  static uint32_t at = 0;
+  if (battPct < 0 || battTest >= 0) return;          // no battery seen, or the made-up test values
+  uint16_t mv = (uint16_t)(battV * 1000);
+  if (!runV0 && now > 6000) runV0 = mv;               // the start, once the first readings have settled
+  if (now - at < 60000) return;
+  at = now;
+  RunRec r = {now / 1000, runV0 ? runV0 : mv, mv};
+  runPrefs.putBytes("cur", &r, sizeof r);
+}
+// header, in place of the name: the last run for RUN_SHOW_MS after power-on, then this run's time and volts
+void runHeader() {
+  char a[24], b[24];
+  uint32_t ms = millis();
+  if (ms < RUN_SHOW_MS && runLast[0].sec) {
+    uint32_t t = runLast[0].sec;
+    snprintf(a, sizeof a, "LAST RUN %lu:%02lu:%02lu", (unsigned long)(t / 3600), (unsigned long)(t / 60 % 60), (unsigned long)(t % 60));
+    snprintf(b, sizeof b, "%.2fV > %.2fV", runLast[0].v0 / 1000.0f, runLast[0].v1 / 1000.0f);
+    txt(u8g2_font_helvB08_tr, TH->logoA, a, 41, 16, -1);
+    txt(u8g2_font_helvB08_tr, TH->logoB, b, 41, 28, -1);
+    return;
+  }
+  uint32_t t = ms / 1000;
+  snprintf(a, sizeof a, "%lu:%02lu:%02lu", (unsigned long)(t / 3600), (unsigned long)(t / 60 % 60), (unsigned long)(t % 60));
+  if (battPct >= 0) snprintf(b, sizeof b, "%.2fV", battV); else strcpy(b, "--V");
+  txt(u8g2_font_helvB12_tr, TH->logoA, a, 41, 24, -1);
+  txt(u8g2_font_helvB12_tr, TH->logoB, b, 41 + txtW(u8g2_font_helvB12_tr, "0:00:00") + 10, 24, -1);
+}
+#endif
+// battery icon (no number): an outline filled to the level; theme colour, amber below 30 %, red at BATT_WARN_PCT
+// and below; ends at x = right (nub included), skipped when it would reach left of minLeft
+void drawBatt(int right, int minLeft) {
+  int bx = right - 18;                           // body 16 x 10 (y 13..22, centre 17.5 = the logo's), nub 2 x 6
+  if (battPct < 0 || bx < minLeft) return;
+  uint16_t c = battPct <= BATT_WARN_PCT ? C_RED : battPct < 30 ? C_AMBER : C_SEG_LO;
+  DRR(bx, 13, 16, 10, 2, c);
+  FR(bx + 16, 15, 2, 6, c);
+  if (battPct > 0) FR(bx + 2, 15, max(1, 12 * battPct / 100), 6, c);   // 0 % = empty outline
+}
+
 // ------------------------------------------------------------------ header and tabs
+// state icons, 13 x 13, bit 12 = left column (drawn from the user's CONNECTED / DISCONNECTED sheet)
+const uint16_t ICON_NO_GAUGE[13] = {0x001C, 0x083E, 0x0463, 0x0243, 0x0106, 0x008C, 0x0248, 0x0620, 0x0C10, 0x1848, 0x18C4, 0x0F82, 0x0700};   // broken link
+const uint16_t ICON_NO_ECU[13]   = {0x1150, 0x0950, 0x05FC, 0x02FC, 0x1D7F, 0x06BC, 0x1F5F, 0x07AC, 0x1FD7, 0x07E8, 0x07F4, 0x0152, 0x0151};   // chip, struck out
+const uint16_t ICON_ECU_OK[13]   = {0x0150, 0x0150, 0x07FC, 0x07FC, 0x1FFF, 0x07F4, 0x1EE7, 0x064C, 0x1F1F, 0x07BC, 0x07FC, 0x0150, 0x0150};   // chip with a tick
+void drawIcon13(int x, int y, const uint16_t *rows, uint16_t c) {
+  for (int r = 0; r < 13; r++)
+    for (int b = 0; b < 13; b++)
+      if (rows[r] >> (12 - b) & 1) G->drawPixel(x + b, y + r - OY, c);
+}
+const uint32_t BREATH_MS = 2000;                 // state icon "breathing": dim -> bright -> dim
 void drawHeader() {
   FRR(6, 4, 28, 28, 7, TH->logo);
   tri(24, 8, 14, 21, 21, 21, C_WHITE);                 // lightning bolt
   tri(18, 30, 28, 17, 21, 17, C_WHITE);
   // "THUNDER GAUGE" with the app's orange -> amber gradient, letter by letter
+#if BATT_RUNTEST
+  runHeader();
+  int x = SW - 60;                                      // the run text stops before the link icon
+#else
   const char *name = "THUNDER GAUGE";
   G->setFont(u8g2_font_helvB12_tr);
   int x = 41, W = txtW(u8g2_font_helvB12_tr, name);
   for (const char *p = name; *p; p++) {
     char ch[2] = {*p, 0};
     G->setTextColor(lerp565(TH->logoA, TH->logoB, (float)(x - 41) / W));
-    G->setCursor(x, 26 - OY);
+    G->setCursor(x, 24 - OY);                          // caps y 13..24: centred on the logo (y 4..31)
     G->print(ch);
     x = G->getCursorX();
   }
+#endif
+  int nameEnd = x + 4;                                  // the battery icon stays right of the name
   // after a BOOT press: the panel setting just chosen, in place of the link state
   if (tuneShownAt && millis() - tuneShownAt < 3000) {   // 0 = never pressed (not at power-on)
     char t[28]; snprintf(t, sizeof t, "CONTRAST %d  %d%%", vcomIdx + 1, brightPct);
-    txt(u8g2_font_helvB08_tr, C_SEG_LO, t, SW - 4, 23, 1);
+    txt(u8g2_font_helvB08_tr, C_SEG_LO, t, SW - 4, 22, 1);
     return;
   }
-  // link state, right side: dot + word
+  // fault codes: a red badge in place of the link state (there are codes only while the ECU answers); tap = ANALYSIS
+  if (dtc.state == 2 && dtc.nCur > 0) {
+    char t[20];
+    snprintf(t, sizeof t, dtc.nCur > 1 ? "! %d-%d +%d" : "! %d-%d", dtc.cur[0][0], dtc.cur[0][1], dtc.nCur - 1);
+    int w = txtW(u8g2_font_helvB08_tr, t) + 12;
+    FRR(SW - 6 - w, 8, w, 20, RADI(4), C_RED);
+    txt(u8g2_font_helvB08_tr, C_WHITE, t, SW - 6 - w / 2, 22, 0);
+    return;
+  }
+  // link state, right side: a 13 px icon (breathing) in front of the battery; SIM in demo mode
   bool link = millis() - lastGood < STALE_MS;
-  const char *st; uint16_t dot;
-  if (demo) { st = "SIM"; dot = C_SEG_LO; }
-  else if (!LINK_ESPNOW && WiFi.status() != WL_CONNECTED) { st = "WIFI"; dot = C_DIM; }
-  else if (!link) { st = "LINK"; dot = C_RED; }
-  else if (!val.ecu) { st = "ECU"; dot = C_DIM; }
-  else { st = "ECU"; dot = C_GREEN; }
-  int tw = txtW(u8g2_font_helvB08_tr, st);
-  txt(u8g2_font_helvB08_tr, dot, st, SW - 6, 23, 1);
-  FC(SW - 6 - tw - 7, 19, 3, dot);
+  const uint16_t *ic = nullptr; uint16_t col;
+  if (demo) col = C_SEG_LO;
+  else if (!LINK_ESPNOW && WiFi.status() != WL_CONNECTED) { ic = ICON_NO_GAUGE; col = C_DIM; }
+  else if (!link) { ic = ICON_NO_GAUGE; col = C_RED; }      // the gauge is not heard
+  else if (!val.ecu) { ic = ICON_NO_ECU; col = C_DIM; }      // gauge heard, the ECU does not answer
+  else { ic = ICON_ECU_OK; col = C_GREEN; }
+  int right = SW - 18;                             // no battery: a little in from the edge
+  if (battPct >= 0) { drawBatt(SW - 6, nameEnd); right = SW - 24 - 6; }   // battery body starts at SW - 24
+  float k = 0.5f - 0.5f * cosf(2 * PI * (millis() % BREATH_MS) / BREATH_MS);   // 0 .. 1 .. 0
+  uint16_t c = lerp565(C_BG, col, 0.55f + 0.45f * k);
+  if (ic) drawIcon13(right - 13, 11, ic, c);                // rows 11..23: centre 17, the logo's
+  else txt(u8g2_font_helvB08_tr, c, "SIM", right, 22, 1);
 }
+int tabOf(int p);                                // settings_page.h
 void drawTabs() {
   // amber like the rest of the screen: open tab filled, the others framed
-  const char *T[N_TABS] = {"RIDE", "SENSORS", "ANALYSIS", "MAP", "GPS"};
+  const char *T[N_TABS] = {"RIDE", "SENSORS", "ANALYSIS", "MAP", "SETTINGS"};
   // one font for every label: the biggest that fits the longest word (five tabs are narrow)
   static const uint8_t *tabFont = nullptr;
   if (!tabFont) {
@@ -598,7 +900,7 @@ void drawTabs() {
   }
   for (int i = 0; i < N_TABS; i++) {
     int x = i * TAB_W + 1, y = TAB_Y + 1, w = TAB_W - 2, h = SH - TAB_Y - 3;
-    bool on = i == page;
+    bool on = i == tabOf(page);                  // pages opened from SETTINGS or MAP keep their tab lit
     if (on) FRR(x, y, w, h, RADI(4), C_AMBER);
     else DRR(x, y, w, h, RADI(4), C_BORD);
     txt(tabFont, on ? C_BG : C_TITLE, T[i], x + w / 2, y + h / 2 + 4, 0);
@@ -710,10 +1012,15 @@ void fastIdleValue(int cx, int top, int h, bool on) {
   txt(u8g2_font_helvB14_tr, c, "0x", x0, top + h, -1);
   seg7(b, x0 + xw, top, h, c, C_GHOST, -1);
 }
-// Each card shows one sensor picked from this list. Tap a card = the next sensor not already on another card.
-// The choice is saved (Preferences "panel" / "sens").
-enum { S_TPS, S_ECT, S_INJ, S_IGT, S_O2, S_FIDLE, S_RPM, S_BATT, S_TRIM, S_SPEED, N_SENS };
-uint8_t sensSlot[N_CARDS] = {S_TPS, S_ECT, S_INJ, S_IGT, S_O2, S_FIDLE, S_RPM, S_BATT};
+// 14 cards (page 1 = 8, page 2 = 6: swipe sideways, or tap the SENSORS tab again), at first one per sensor in order
+// of importance. Tap a card = the next sensor no other card shows, then empty, then round again; with every sensor
+// shown, a tap empties the card and the next tap brings its sensor back. Saved as Preferences "panel" / "sens2".
+enum { S_TPS, S_ECT, S_INJ, S_IGT, S_O2, S_FIDLE, S_RPM, S_BATT, S_TRIM, S_SPEED, S_MAP, S_IAT, S_LOOP, S_PUMP, N_SENS };   // saved numbers: add new ones at the end
+const uint8_t S_EMPTY = 255;                     // an empty card
+const int N_SLOTS = N_SENS;
+uint8_t sensSlot[N_SLOTS] = {S_RPM, S_SPEED, S_ECT, S_BATT, S_TPS, S_O2, S_LOOP, S_PUMP,     // by importance
+                             S_TRIM, S_INJ, S_IGT, S_MAP, S_IAT, S_FIDLE};
+int sensPage = 0;
 void drawSensor(int id, int col, int row) {
   bool on = val.ecu;
   char b[12], s[12];
@@ -773,34 +1080,68 @@ void drawSensor(int id, int col, int row) {
       bigCard(col, row, "SPEED", b, sp ? C_AMBER : C_OFF, "km/h", "", false);
       break;
     }
+    case S_MAP: {  // "-" on the Wave 110i: its ECU sends no MAP
+      bool m = on && !isnan(val.map);
+      if (m) snprintf(b, sizeof b, "%3d", (int)lroundf(val.map)); else strcpy(b, "  -");
+      bigCard(col, row, "MAP", b, m ? C_AMBER : C_OFF, nullptr, "kPa", false);
+      break;
+    }
+    case S_IAT: {
+      bool a = on && !isnan(val.iat);
+      if (a) snprintf(b, sizeof b, "%3d", (int)lroundf(val.iat)); else strcpy(b, "  -");
+      bigCard(col, row, "IAT", b, a ? C_AMBER : C_OFF, nullptr, "", true);
+      break;
+    }
+    case S_LOOP: {  // injection mode, as on ANALYSIS
+      card(CX2[col], CY2[row], CW2, CH2, "INJ MODE");
+      const char *w = !on ? "-" : val.cut ? "CUT" : val.openLoop ? "OPEN" : "CLOSED";
+      uint16_t c = !on ? C_OFF : val.cut ? C_RED : val.openLoop ? C_SEG_HI : C_GREEN;
+      txt(u8g2_font_helvB18_tr, c, w, CX2[col] + CW2 / 2, CY2[row] + 50, 0);
+      break;
+    }
+    case S_PUMP:
+      card(CX2[col], CY2[row], CW2, CH2, "FUEL PUMP");
+      txt(u8g2_font_helvB18_tr, !on ? C_OFF : val.pump ? C_GREEN : C_DIM, !on ? "-" : val.pump ? "ON" : "OFF", CX2[col] + CW2 / 2, CY2[row] + 50, 0);
+      break;
   }
 }
 void pageSensors() {
-  for (int i = 0; i < N_CARDS; i++) drawSensor(sensSlot[i], i % 2, i / 2);
+  for (int i = 0; i < N_CARDS && sensPage * N_CARDS + i < N_SLOTS; i++) {
+    int id = sensSlot[sensPage * N_CARDS + i];
+    if (id < N_SENS) { drawSensor(id, i % 2, i / 2); continue; }
+    DRR(CX2[i % 2], CY2[i / 2], CW2, CH2, RADI(6), TH->pillOff);   // empty: a faint outline, tap to fill it
+  }
+  for (int k = 0; k < 2; k++) FR(SW / 2 - 13 + k * 14, 288, 12, 3, k == sensPage ? C_AMBER : C_BORD);   // page marks
 }
 // tap on the Sensors page: which card (0-7), or -1
 int sensorCardHit(int x, int y) {
-  for (int i = 0; i < N_CARDS; i++) {
+  for (int i = 0; i < N_CARDS && sensPage * N_CARDS + i < N_SLOTS; i++) {
     int cx = CX2[i % 2], cy = CY2[i / 2];
     if (x >= cx && x < cx + CW2 && y >= cy && y < cy + CH2) return i;
   }
   return -1;
 }
-void sensorNext(int slot) {
-  int id = sensSlot[slot];
-  for (int n = 0; n < N_SENS; n++) {
-    id = (id + 1) % N_SENS;
+const uint8_t S_ORDER[N_SENS + 1] = {S_RPM, S_SPEED, S_ECT, S_BATT, S_TPS, S_O2, S_LOOP, S_PUMP, S_TRIM, S_INJ, S_IGT,
+                                     S_MAP, S_IAT, S_FIDLE, S_EMPTY};   // the order a tap goes through
+void sensorTap(int slot) {
+  int at = 0;
+  while (at < N_SENS && S_ORDER[at] != sensSlot[slot]) at++;   // an empty card sits at the end of the list
+  for (int n = 1; n <= N_SENS + 1; n++) {
+    uint8_t id = S_ORDER[(at + n) % (N_SENS + 1)];
     bool used = false;
-    for (int i = 0; i < N_CARDS; i++) if (i != slot && sensSlot[i] == id) used = true;
-    if (!used) break;
+    for (int i = 0; i < N_SLOTS; i++) if (i != slot && sensSlot[i] == id && id != S_EMPTY) used = true;
+    if (!used) { sensSlot[slot] = id; break; }
   }
-  sensSlot[slot] = id;
-  prefs.putBytes("sens", sensSlot, sizeof sensSlot);
+  prefs.putBytes("sens2", sensSlot, sizeof sensSlot);
 }
 void sensorLoad() {
-  uint8_t t[N_CARDS];
-  if (prefs.getBytes("sens", t, sizeof t) != sizeof t) return;   // an older 6-card save -> defaults
-  for (int i = 0; i < N_CARDS; i++) if (t[i] >= N_SENS) return;
+  uint8_t t[N_SLOTS];
+  if (prefs.getBytes("sens2", t, sizeof t) != sizeof t) return;   // none yet: one card per sensor by importance
+  bool seen[N_SENS] = {};
+  for (int i = 0; i < N_SLOTS; i++) {
+    if (t[i] != S_EMPTY && (t[i] >= N_SENS || seen[t[i]])) return;
+    if (t[i] != S_EMPTY) seen[t[i]] = true;
+  }
   memcpy(sensSlot, t, sizeof t);
 }
 
@@ -809,6 +1150,9 @@ void pill(int x, int y, int w, const char *t, bool on, uint16_t c, uint16_t tc) 
   FRR(x, y, w, 20, 10, on ? c : TH->pillOff);
   txt(u8g2_font_helvB08_tr, on ? tc : TH->pillTxt, t, x + w / 2, y + 14, 0);
 }
+const int AI_BX = 122, AI_BY = 226, AI_BW = 114, AI_BH = 62;   // ASK AI: the right half of the DTC row (ai_dash.h)
+bool aiMoving();
+bool aiKeySaved();                                // a Gemini key is saved: only then the ASK AI buttons show
 void pageAnalysis() {
   bool on = val.ecu;
   char b[16];
@@ -853,47 +1197,68 @@ void pageAnalysis() {
   if (on && val.neutral) txt(u8g2_font_helvB18_tr, C_GREEN, "N", 179, 210, 0);
   else txt(u8g2_font_helvB12_tr, on ? C_DIM : C_OFF, on ? "IN GEAR" : "-", 179, 206, 0);
   // fault codes
-  DRR(4, 226, 232, 62, 6, C_BORD);
+  // fault codes (left half) and the AI mechanic (right half); with no AI key the codes take the whole row
+  const bool wide = !aiKeySaved();
+  const int DW = wide ? 232 : 114, DC = 4 + DW / 2;     // box width, its centre
+  DRR(4, 226, DW, 62, 6, C_BORD);
   txt(u8g2_font_helvB10_tr, C_TITLE, "DTC CODE", 11, 244, -1);
+  if (on && dtc.state == 2 && dtc.nCur + dtc.nMem > 0) txt(u8g2_font_helvB08_tr, C_AMBER, wide ? "TAP TO CLEAR" : "CLEAR", 4 + DW - 6, 243, 1);   // tap the box to clear
+  if (aiKeySaved()) {                        // no key: no ASK AI box
+    bool can = !aiMoving();                    // the chat is for when the bike stands
+    DRR(AI_BX, AI_BY, AI_BW, AI_BH, 6, can ? C_AMBER : C_BORD);
+    txt(u8g2_font_helvB10_tr, C_TITLE, "AI MECHANIC", AI_BX + 8, AI_BY + 18, -1);
+    txt(u8g2_font_helvB18_tr, can ? C_AMBER : C_OFF, "ASK AI", AI_BX + AI_BW / 2, AI_BY + 51, 0);
+  }
   if (dtc.state == 2) {
     snprintf(b, sizeof b, "MEM %d", dtc.nMem);
-    txt(u8g2_font_helvB08_tr, dtc.nMem ? C_SEG_HI : C_DIM, b, 229, 243, 1);
-    if (!dtc.nCur) txt(u8g2_font_helvB18_tr, C_GREEN, "NONE", 120, 277, 0);
+    txt(u8g2_font_helvB08_tr, dtc.nMem ? C_SEG_HI : C_DIM, b, DC, 283, 0);   // stored codes under the current ones (the title row is full)
+    if (!dtc.nCur) txt(u8g2_font_helvB18_tr, C_GREEN, "NONE", DC, 268, 0);
     else {
-      char line[40] = "";
-      int shown = min(dtc.nCur, 3);
+      char line[48] = "";
+      int shown = min(dtc.nCur, wide ? 5 : 2);
       for (int i = 0; i < shown; i++) {
         char one[10]; snprintf(one, sizeof one, "%s%d-%d", i ? " " : "", dtc.cur[i][0], dtc.cur[i][1]);
         strncat(line, one, sizeof line - strlen(line) - 1);
       }
       if (dtc.nCur > shown) { char more[8]; snprintf(more, sizeof more, " +%d", dtc.nCur - shown); strncat(line, more, sizeof line - strlen(line) - 1); }
-      txt(u8g2_font_helvB18_tr, C_RED, line, 120, 277, 0);
+      txt(u8g2_font_helvB12_tr, C_RED, line, DC, 266, 0);
     }
   } else {
     const char *w = dtc.state == 1 ? "READING..." : dtc.state == 3 ? "NO ANSWER" : on ? "TAP TAB" : "-";
-    txt(u8g2_font_helvB12_tr, C_DIM, w, 120, 274, 0);
+    txt(u8g2_font_helvB12_tr, C_DIM, w, DC, 274, 0);
   }
 }
 
 // ------------------------------------------------------------------ tab 4: map (+ track log)
 #include "map_track.h"
 #include "trips.h"        // TRIPS: saved rides as a list, replay on the map (button on the MAP tab)
-#include "gps_page.h"     // tab 5: GPS details
+#include "gps_page.h"     // SETTINGS > GPS: GPS details
 #include "sim_gps.h"      // SIMULATION: drive along the map's roads, made-up satellites
 #include "link_page.h"    // LINK page: tap the link state in the header
-#include "settings_page.h"  // SETTINGS page: tap the logo
+#include "settings_page.h"  // tab 5: SETTINGS menu and its sub-pages
+#include "pair_page.h"      // PAIR: pick the gauge this screen listens to
+#include "trip_stats.h"     // STATS: the replayed ride's numbers (tap the REPLAY box)
 
 // ------------------------------------------------------------------ frame
+bool dtcPopUp();                                  // a new fault code while standing: the pop-up over the page (below)
+void dtcPopPaint();
+void clrPaint();                                  // clear fault codes: the pop-up (below)
+bool dumpFrame = false;                          // USB tests: the next frame also goes out over Serial (D)
 void drawAll() {
+  if (dumpFrame) { Serial.print("\nDUMP\n"); Serial.flush(); }
   for (int b = 0; b < SH / BAND; b++) {
     OY = b * BAND;
     cv->moveTo(0, OY);
     cv->fillScreen(C_BG);
-    if (page == 0) pageRide(); else if (page == 1) pageSensors(); else if (page == 2) pageAnalysis(); else if (page == 3) pageMap(); else if (page == 4) pageGps(); else if (page == PAGE_LINK) pageLink(); else if (page == PAGE_CAL) pageCal(); else if (page == PAGE_TRIPS) pageTrips(); else pageSettings();
-    if (OY < HEAD_H) { FR(0, 0, SW, HEAD_H, C_BG); drawHeader(); }   // map trail lines may reach under the header
-    if (OY + BAND > TAB_Y) { FR(0, TAB_Y, SW, SH - TAB_Y, C_BG); drawTabs(); }
+    if (page == 0) pageRide(); else if (page == 1) pageSensors(); else if (page == 2) pageAnalysis(); else if (page == 3) pageMap(); else if (page == PAGE_GPS) pageGps(); else if (page == PAGE_LINK) pageLink(); else if (page == PAGE_CAL) pageCal(); else if (page == PAGE_TRIPS) pageTrips(); else if (page == PAGE_STATS) pageStats(); else if (page == PAGE_PAIR) pagePair(); else pageSettings();
+    if (clrState) clrPaint(); else if (dtcPopUp()) dtcPopPaint();
+    bool bigMap = page == 3 && mapBig;               // the full-screen map: no logo bar, no tabs
+    if (!bigMap && OY < HEAD_H) { FR(0, 0, SW, HEAD_H, C_BG); drawHeader(); }   // map trail lines may reach under the header
+    if (!bigMap && OY + BAND > TAB_Y) { FR(0, TAB_Y, SW, SH - TAB_Y, C_BG); drawTabs(); }
+    if (dumpFrame) Serial.write((const uint8_t *)cv->getFramebuffer(), SW * BAND * 2);
     cv->flush();
   }
+  if (dumpFrame) { Serial.flush(); dumpFrame = false; }
 }
 
 // ------------------------------------------------------------------ power-on logo
@@ -985,9 +1350,128 @@ bool touchAt(int &x, int &y) {
   return true;
 }
 
+#include "ai_dash.h"   // AI mechanic: ASK AI on ANALYSIS
+
+// ------------------------------------------------------------------ fault code pop-up
+// Shown once for each new set of current codes, only while the bike stands (not over the gauge while riding).
+// OK = seen; ASK AI = seen, the chat opens with the question typed in. The meanings are the usual Honda PGM-FI main codes.
+uint32_t dtcAck = 0;                              // the codes already seen (0 = none)
+bool dtcTest = false;                             // USB tests (F): made-up codes, no gauge needed
+const int DP_X = 12, DP_Y = 64, DP_W = 216, DP_H = 176;
+uint32_t dtcSig() { uint32_t h = 7; for (int i = 0; i < min(dtc.nCur, 6); i++) h = h * 131 + dtc.cur[i][0] * 256 + dtc.cur[i][1] + 1; return h; }
+bool dtcPopUp() { return dtc.state == 2 && dtc.nCur > 0 && dtcSig() != dtcAck && !aiMoving() && page != PAGE_SET && page != PAGE_CAL && !replayOn; }
+const char *dtcName(int main) {
+  switch (main) {
+    case 1: return "MAP SENSOR";
+    case 7: return "ENGINE TEMP SENSOR";
+    case 8: return "THROTTLE SENSOR";
+    case 9: return "INTAKE AIR TEMP SENSOR";
+    case 11: return "SPEED SENSOR";
+    case 12: return "FUEL INJECTOR";
+    case 21: return "O2 SENSOR";
+    case 23: return "O2 SENSOR HEATER";
+    case 29: return "IDLE AIR CONTROL";
+    case 33: return "ECU MEMORY";
+    case 52: return "CRANK SENSOR";
+    case 54: return "BANK ANGLE SENSOR";
+  }
+  return aiKeySaved() ? "ASK AI FOR THE MEANING" : "SEE THE SERVICE MANUAL";
+}
+const AiBox DTC_OK = {DP_X + 10, DP_Y + DP_H - 46, 80, 36};
+const AiBox DTC_ASK = {DP_X + 96, DP_Y + DP_H - 46, DP_W - 106, 36};
+const AiBox DTC_OK_W = {DP_X + 10, DP_Y + DP_H - 46, DP_W - 20, 36};   // OK alone, with no AI key
+void dtcPopPaint() {
+  FR(DP_X - 4, DP_Y - 4, DP_W + 8, DP_H + 8, C_BG);
+  card(DP_X, DP_Y, DP_W, DP_H, nullptr);
+  if (cardStyle == 3) bevelBox(DP_X, DP_Y, DP_W, DP_H, 8, C_RED, 0, false); else DRR(DP_X, DP_Y, DP_W, DP_H, RADI(6), C_RED);
+  txt(u8g2_font_helvB10_tr, C_RED, "ECU FAULT CODE", SW / 2, DP_Y + 26, 0);
+  char b[32] = "";
+  for (int i = 0; i < min(dtc.nCur, 2); i++) { char one[10]; snprintf(one, sizeof one, "%s%d-%d", i ? "  " : "", dtc.cur[i][0], dtc.cur[i][1]); strncat(b, one, sizeof b - strlen(b) - 1); }
+  txt(u8g2_font_helvB18_tr, C_RED, b, SW / 2, DP_Y + 66, 0);
+  txt(u8g2_font_helvB08_tr, C_SCALE, dtcName(dtc.cur[0][0]), SW / 2, DP_Y + 90, 0);
+  if (dtc.nCur > 2) { snprintf(b, sizeof b, "+%d MORE ON ANALYSIS", dtc.nCur - 2); txt(u8g2_font_helvB08_tr, C_DIM, b, SW / 2, DP_Y + 108, 0); }
+  if (aiKeySaved()) { aiButton(DTC_OK, "OK", CH_EDGE, C_TITLE); aiButton(DTC_ASK, "ASK AI", CH_OR, CH_OR); }
+  else aiButton(DTC_OK_W, "OK", CH_EDGE, C_TITLE);
+}
+void dtcPopTap(int x, int y) {
+  if (!aiKeySaved()) { if (aiIn(DTC_OK_W, x, y)) dtcAck = dtcSig(); return; }
+  if (aiIn(DTC_OK, x, y)) dtcAck = dtcSig();
+  else if (aiIn(DTC_ASK, x, y)) {
+    dtcAck = dtcSig();
+    aiDraft = "รหัส";
+    for (int i = 0; i < min(dtc.nCur, 3); i++) aiDraft += " " + String(dtc.cur[i][0]) + "-" + String(dtc.cur[i][1]);
+    aiDraft += " คืออะไร ขี่ต่อได้ไหม";
+    aiOpen();
+  }
+}
+// ------------------------------------------------------------------ clear fault codes
+// Tap the DTC CODE box on ANALYSIS (codes shown, bike standing). Asks first; the gauge clears only with the engine
+// stopped (rpm 0 in a fresh reading, its own check) and answers TglClr, then sends the codes again.
+const AiBox CLR_NO = {DP_X + 10, DP_Y + DP_H - 46, 92, 36};
+const AiBox CLR_YES = {DP_X + 108, DP_Y + DP_H - 46, DP_W - 118, 36};
+const AiBox CLR_OK = {DP_X + 10, DP_Y + DP_H - 46, DP_W - 20, 36};
+bool dtcBoxHit(int x, int y) { return page == 2 && x >= 4 && x < (aiKeySaved() ? 118 : 236) && y >= 226 && y < 288; }   // the whole row with no AI key
+void clrOpen() {
+  if (demo || !val.ecu || dtc.state != 2 || dtc.nCur + dtc.nMem == 0 || aiMoving()) return;   // nothing to clear here
+  clrState = 1;
+}
+void clrSend() {
+  clrAt = millis();
+  if (val.rpm > 0) { clrRes = TGL_CLR_ENGINE_ON; clrState = 3; return; }   // the gauge checks it too
+#if LINK_ESPNOW
+  TglHead h = {TGL_MAGIC, TGL_VER, TGL_DTC_CLR, myGauge};
+  if (esp_now_send(gaugePeer ? gaugeMac : BCAST, (const uint8_t *)&h, sizeof h) == ESP_OK) { clrState = 2; Serial.println("clear codes: asked the gauge"); }
+  else { clrRes = CLR_NO_LINK; clrState = 3; }
+#else
+  clrState = 2; drawAll();
+  HTTPClient http; WiFiClient client;
+  http.setTimeout(20000);
+  String js;
+  if (http.begin(client, "http://" GAUGE_HOST "/api/dtc/clear") && http.POST("") == 200) js = http.getString();
+  http.end();
+  clrRes = js.indexOf("\"ok\":true") >= 0 ? TGL_CLR_OK : js.indexOf("ดับเครื่อง") >= 0 ? TGL_CLR_ENGINE_ON : js.length() ? TGL_CLR_REFUSED : CLR_NO_LINK;
+  clrMem = 0; clrState = 3;
+  fetchDtc();
+#endif
+}
+void clrPaint() {
+  FR(DP_X - 4, DP_Y - 4, DP_W + 8, DP_H + 8, C_BG);
+  card(DP_X, DP_Y, DP_W, DP_H, nullptr);
+  bool good = clrState == 3 && clrRes == TGL_CLR_OK, bad = clrState == 3 && !good;
+  uint16_t ec = good ? C_GREEN : bad ? C_RED : C_AMBER;
+  if (cardStyle == 3) bevelBox(DP_X, DP_Y, DP_W, DP_H, 8, ec, 0, false); else DRR(DP_X, DP_Y, DP_W, DP_H, RADI(6), ec);
+  const int cx = SW / 2;
+  if (clrState == 1) {
+    txt(u8g2_font_helvB12_tr, C_AMBER, "CLEAR FAULT CODES?", cx, DP_Y + 30, 0);
+    txt(u8g2_font_helvB10_tr, C_TITLE, "ENGINE OFF, KEY ON", cx, DP_Y + 62, 0);
+    txt(u8g2_font_helvB08_tr, C_DIM, "A CODE COMES BACK IF", cx, DP_Y + 88, 0);
+    txt(u8g2_font_helvB08_tr, C_DIM, "THE FAULT IS STILL THERE", cx, DP_Y + 104, 0);
+    aiButton(CLR_NO, "CANCEL", CH_EDGE, C_TITLE);
+    aiButton(CLR_YES, "CLEAR", CH_OR, CH_OR);
+  } else if (clrState == 2) {
+    txt(u8g2_font_helvB12_tr, C_AMBER, "CLEARING...", cx, DP_Y + 70, 0);
+    txt(u8g2_font_helvB08_tr, C_DIM, "KEEP THE KEY ON", cx, DP_Y + 100, 0);
+  } else {
+    txt(u8g2_font_helvB12_tr, ec, good ? "CODES CLEARED" : "NOT CLEARED", cx, DP_Y + 34, 0);
+    char b[32];
+    const char *why = good ? "THE CODE LIST IS READ AGAIN" : clrRes == TGL_CLR_ENGINE_ON ? "STOP THE ENGINE FIRST" :
+                      clrRes == TGL_CLR_NO_ECU ? "THE ECU DID NOT ANSWER" : clrRes == TGL_CLR_NO_RPM ? "NO FRESH ECU READING, TRY AGAIN" :
+                      clrRes == TGL_CLR_SIM ? "THE GAUGE IS IN SIMULATION" : clrRes == CLR_NO_LINK ? "NO ANSWER FROM THE GAUGE" : nullptr;
+    if (!why) { snprintf(b, sizeof b, "THE ECU REFUSED (MEMORY %d)", clrMem); why = b; }
+    txt(u8g2_font_helvB08_tr, C_TITLE, why, cx, DP_Y + 74, 0);
+    aiButton(CLR_OK, "OK", CH_EDGE, C_TITLE);
+  }
+}
+void clrTap(int x, int y) {
+  if (clrState == 1) { if (aiIn(CLR_NO, x, y)) clrState = 0; else if (aiIn(CLR_YES, x, y)) clrSend(); }
+  else if (clrState == 3 && aiIn(CLR_OK, x, y)) clrState = 0;
+}
 void openPage(int p) {
   if (replayOn) replayStop();                    // a tab ends the replay
+  if (p == 1 && page == 1) sensPage ^= 1;        // the SENSORS tab again: the other card page
   page = p;
+  mapBig = false;
+  if (p == PAGE_SET) { setSub = -1; setScroll = 0; aiPrefsPeek(); }   // the SETTINGS tab always opens on its menu, at the top
   if (page == 2 && val.ecu && (dtc.state != 2 || millis() - dtc.at > 30000)) fetchDtc();
 }
 
@@ -995,6 +1479,9 @@ void openPage(int p) {
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BOOT, INPUT_PULLUP);
+#if BATT_SENSE
+  analogSetPinAttenuation(PIN_BATT, ADC_11db);         // 0 .. ~3.1 V at the pin (4.2 V battery / 2 = 2.1 V)
+#endif
   ledcAttach(PIN_TFT_BL, 25000, 8);   // 25 kHz: เหนือช่วงที่หูได้ยิน (5 kHz มีเสียงหวีดตอนใช้แบต)
   ledcWrite(PIN_TFT_BL, 0);
   panel->begin(40000000);
@@ -1009,14 +1496,20 @@ void setup() {
   vcomIdx = min((int)prefs.getUChar("vcom", 7), N_VCOM - 1);
   settingsLoad();                                      // theme, brightness, night mode, dim / off timers
   calLoad();                                           // touch calibration, if it was done
+  pairLoad();                                          // which gauge this screen listens to
   chartLoad();                                         // which two values the Ride charts show
+  rideSelLoad();                                       // which values the Ride cards show
+  aiPrefsPeek();                                       // a Gemini key saved? (no key = no ASK AI buttons)
   lastActive = millis();
   recOn = prefs.getBool("rec", false);                 // REC switch as it was at power-off
-  sensorLoad();                                        // which sensor each card on the Sensors tab shows
+  sensorLoad();                                        // what each card on the Sensors tab shows
   gpsPosShown = prefs.getBool("gpspos", true);         // GPS tab: LAT / LON shown or hidden
+#if BATT_RUNTEST
+  runBegin();                                          // battery runtime test: keep the last run
+#endif
   splash(0.15);                                        // power-on logo
   applyTune();                                         // backlight on
-  mapBegin();                                          // SD card + map buffer (61 KB), before Wi-Fi
+  mapBegin();                                          // SD card + map buffer (77 KB), before Wi-Fi
   splash(0.6);
   mapSetZoom(prefs.getUChar("mapz", 14));               // map zoom as it was (or the nearest the card has)
   Serial.printf("canvas %s, heap %u, largest %u\n", ok ? "ok" : "FAILED", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
@@ -1034,6 +1527,9 @@ void setup() {
   lastActive = millis();
 }
 
+bool tDrawNow = false;                           // draw at once (a list being dragged)
+uint32_t tDraw = 0;                              // when the last frame was drawn
+const uint32_t DTC_IDLE_MS = 120000;             // fault codes on other tabs: every 2 min while standing
 void loop() {
   uint32_t now = millis();
   // BOOT: short press = next VCOM (contrast), hold 1 s = brightness +20 %
@@ -1046,11 +1542,16 @@ void loop() {
   btnPrev = btn;
 
   static bool ecuPrev = false;
+#if LINK_ESPNOW
+  pairLoop();
+#endif
+  aiMoveTrack();                                 // ASK AI / Wi-Fi pages: locked only while really moving
   if (demo) { demoValues(); takeEspNow(); }
 #if LINK_ESPNOW
   else if (takeEspNow()) { lastGood = now; decode(); }
   else if (now - lastGood > STALE_MS) { live = Live(); decode(); }
   if (!demo && dtc.state == 1 && now - dtc.at > 12000) dtc.state = 3;   // the gauge never answered
+  if (clrState == 2 && now - clrAt > 25000) { clrRes = CLR_NO_LINK; clrState = 3; }   // 3 memories x up to 5 s, plus a wake-up
 #else
   else if (demo) {}
   else if (now - lastPoll >= POLL_MS) {
@@ -1060,53 +1561,130 @@ void loop() {
   }
 #endif
   // fault codes: once when the ECU starts answering (as the gauge page), then every DTC_EVERY_MS on the Analysis tab
-  if (!demo && val.ecu && !ecuPrev) fetchDtc();
+  if (dtcTest) {}
+  else if (!demo && val.ecu && !ecuPrev) fetchDtc();
   else if (!demo && val.ecu && page == 2 && now - dtc.at > DTC_EVERY_MS) fetchDtc();
-  if (!val.ecu && !demo && dtc.state == 2 && now - lastGood > 10000) dtc = Dtc();
+  else if (!demo && val.ecu && !aiMoving() && now - dtc.at > DTC_IDLE_MS) fetchDtc();   // the header badge on every page
+  if (!val.ecu && !demo && !dtcTest && dtc.state == 2 && now - lastGood > 10000) dtc = Dtc();
+  if (dtc.state == 2 && !dtc.nCur) dtcAck = 0;   // codes gone: the same code coming back is shown again
   ecuPrev = val.ecu;
 
-  // touch: tap a tab = open it, a Sensors card = next sensor, REC chip on the map = recording on/off, hold 0.8 s = simulation on/off
+  // touch: tap a tab = open it, a Sensors card = next sensor, REC chip on the map = recording on/off, drag = scroll a list
   static bool wasDown = false, held = false;
   static uint32_t tTouch = 0, downAt = 0;
   static int tx = 0, ty = 0, tRawX = 0, tRawY = 0;
   if (now - tTouch >= 30) {
     tTouch = now;
     int x, y;
-    bool down = touchAt(x, y);
+    bool down = aiTouch(x, y);                   // the panel, or a tap sent over USB (tests)
     static bool wakeTap = false;
     if (down) lastActive = now;
     if (down && !wasDown) { downAt = now; held = false; wakeTap = screenOff; if (screenOff) backlightUpdate(true); }   // a touch on a dark screen only wakes it
     // the tap is where the touch last was before lifting: a stylus' first sample, while the pressure builds, is off
     if (down) { tx = x; ty = y; tRawX = touchRawX; tRawY = touchRawY; }
-    if (down && !held && !wakeTap && page != PAGE_SET && page != PAGE_CAL && page != PAGE_TRIPS && !replayOn && now - downAt >= 800) { held = true; setSim(!demo); }
-    if (!down && wasDown && !held && !wakeTap && now - downAt < 600) {
-      if (page == PAGE_CAL) calTap(tRawX, tRawY);     // touch calibration: the two crosses
-      else if (logoTapHit(tx, ty)) openPage(PAGE_SET);     // logo: SETTINGS page
+    static int dragY = -1, dragFrom = 0;
+    static bool dragged = false;
+    bool setList = page == PAGE_SET;               // the SETTINGS menu and its sub-pages drag like the trip list
+    bool stList = page == PAGE_STATS;              // and the STATS list
+    if (down && !wasDown) { dragY = y; dragFrom = setList ? setScroll : stList ? stScroll : tripScroll; dragged = false; }
+    static int swX = 0, swY = 0;                   // SENSORS: a sideways swipe turns the card page
+    if (down && now - downAt < 80) { swX = x; swY = y; }
+    if (down && page == 1 && abs(x - swX) > 30) dragged = true;   // no card tap at the end of a swipe
+    if (!down && wasDown && page == 1 && dragged && abs(tx - swX) > 60 && abs(ty - swY) < 60) { sensPage ^= 1; tDrawNow = true; }
+    // the first ~80 ms of a touch are not trusted (the panel's first samples are off while the pressure builds);
+    // a drag needs 12 px and a list longer than the card, else the touch stays a tap (open the ride)
+    if (down && !dragged && now - downAt < 80) { dragY = y; dragFrom = setList ? setScroll : stList ? stScroll : tripScroll; }
+    if (down && page == PAGE_TRIPS && tripDelAsk < 0 && dragY >= TRIP_ROW_Y && dragY < TRIP_LIST_END && tripScrollMax() > 0) {
+      if (abs(y - dragY) > 12) dragged = true;
+      if (dragged) { int s = constrain(dragFrom - (y - dragY), 0, tripScrollMax()); if (s != tripScroll) { tripScroll = s; tDrawNow = true; } }
+    }
+    if (down && stList && statsScrollMax() > 0 && dragY >= UI_LIST_Y && dragY < UI_LIST_Y1) {
+      if (abs(y - dragY) > 12) dragged = true;
+      if (dragged) { int s = constrain(dragFrom - (y - dragY), 0, statsScrollMax()); if (s != stScroll) { stScroll = s; tDrawNow = true; } }
+    }
+    if (down && setList && setScrollMax() > 0 && dragY >= setListY0() && dragY < UI_LIST_Y1) {
+      if (abs(y - dragY) > 12) dragged = true;
+      if (dragged) { int s = constrain(dragFrom - (y - dragY), 0, setScrollMax()); if (s != setScroll) { setScroll = s; tDrawNow = true; } }
+    }
+    if (!down && wasDown && !held && !wakeTap && !dragged && now - downAt < 600) {
+      if (clrState) clrTap(tx, ty);                 // clear fault codes: CANCEL / CLEAR / OK
+      else if (dtcPopUp()) dtcPopTap(tx, ty);       // a new fault code: OK / ASK AI
+      else if (page == 3 && mapBig && replayOn) tripsTap(tx, ty);   // full-screen replay: the strip, else back
+      else if (page == 3 && mapBig && !replayOn) { mapBig = false; mapLoaded = false; }   // full-screen map: any tap = back
+      else if (page == PAGE_CAL) calTap(tRawX, tRawY);     // touch calibration: the two crosses
       else if (settingsTap(tx, ty)) {}                // a row on the SETTINGS page
-      else if (linkTapHit(tx, ty)) openPage(PAGE_LINK);   // link state in the header: connection details
+      else if (pairTap(tx, ty)) {}                    // PAIR: tap a gauge
+      else if (statsTap(tx, ty)) {}                   // STATS: back to the replay
+      else if (linkTapHit(tx, ty)) openPage(dtc.state == 2 && dtc.nCur ? 2 : PAGE_LINK);   // link state (or the fault badge) in the header
       else if (tripsTap(tx, ty)) {}                  // TRIPS button, the trip list, the replay controls
       else if (recChipHit(tx, ty)) recToggle();  // REC chip on the map
       else if (zoomHit(tx, ty)) mapZoomNext();   // scale bar on the map: zoom 13 / 14 / 15
       else if (gpsPosHit(tx, ty)) { gpsPosShown = !gpsPosShown; prefs.putBool("gpspos", gpsPosShown); }   // GPS: LAT / LON
+      else if (dtcBoxHit(tx, ty)) clrOpen();         // ANALYSIS: DTC CODE box = clear the codes (asks first)
+      else if (aiBtnHit(tx, ty)) aiOpen();           // ANALYSIS: ASK AI
+      else if (mapAreaHit(tx, ty)) { mapBig = true; mapLoaded = false; }   // MAP: the map over the whole screen
       else if (chartTap(tx, ty)) {}                  // Ride chart: left half = line A, right half = line B
-      else if (page == 1 && sensorCardHit(tx, ty) >= 0) sensorNext(sensorCardHit(tx, ty));   // card: next sensor
+      else if (rideTap(tx, ty)) {}                   // Ride: a value card = the next value
+      else if (page == 1 && sensorCardHit(tx, ty) >= 0) sensorTap(sensPage * N_CARDS + sensorCardHit(tx, ty));   // card: the next sensor not shown, or empty
       else if (ty >= TAB_Y - 6) openPage(constrain(tx / TAB_W, 0, N_TABS - 1));   // only the tab bar changes the page
     }
     wasDown = down;
   }
+  int key = aiSerial();                          // USB tests: A = open the AI chat, D = screen dump
+  if (key == 'A' && !aiMoving()) aiOpen();
+  else if (key == 'D') dumpFrame = true;
+  else if (key == 'B') {                         // USB tests: made-up battery 75 / 25 / 10 / 0 / 100 %, then off
+    static const int8_t T[] = {75, 25, 10, 0, 100, -1};
+    static int i = -1; i = (i + 1) % 6; battTest = T[i];
+    if (battTest < 0) { battPct = -1; battV = 0; }   // back to the real reading
+    Serial.printf("batt test: %d%%\n", battTest);
+  }
+  else if (key == 'P') {                         // USB tests: the gauges heard (pairing)
+    uint32_t t = millis();
+    portENTER_CRITICAL(&rxMux); int rawN = gCandN; GaugeCand r0 = gCand[0]; portEXIT_CRITICAL(&rxMux);
+    GaugeCand c[4]; int n = gaugesNear(c);
+    uint8_t ch = 0; wifi_second_chan_t sc; esp_wifi_get_channel(&ch, &sc);
+    wifi_ps_type_t ps = WIFI_PS_NONE; esp_wifi_get_ps(&ps);
+    static uint32_t lastAll = 0; uint32_t all = rxAll;
+    Serial.printf("pair test: raw %d (first %08lX, %ld ms ago), near %d, paired %08lX | ch %u ps %d mode %d st %d frames +%lu heap %u\n", rawN, (unsigned long)r0.name, (long)(t - r0.at), n, (unsigned long)myGauge,
+                  ch, (int)ps, (int)WiFi.getMode(), (int)WiFi.status(), (unsigned long)(all - lastAll), ESP.getFreeHeap());
+    lastAll = all;
+    Serial.printf("  gps: fix %d, %.1f km/h, hdop %.2f, moving %d\n", (int)val.fix, val.speed, gpsInfo.hdop100 / 100.0f, (int)aiMoving());
+  }
+  else if (key == 'F') {                         // USB tests: made-up fault codes on / off
+    dtcTest = !dtcTest; dtc = Dtc(); dtcAck = 0;
+    if (dtcTest) { dtc.state = 2; dtc.nCur = 3; dtc.nMem = 2; dtc.cur[0][0] = 7; dtc.cur[0][1] = 1; dtc.cur[1][0] = 12; dtc.cur[1][1] = 1; dtc.cur[2][0] = 21; dtc.cur[2][1] = 1; dtc.at = now; }
+  }
+  frameDue = (now - tDraw >= 90 || (tDrawNow && now - tDraw >= 40)) && !screenOff;   // a frame goes out this loop
   mapTrackLoop(now);
   tripsLoop();                                   // trip list: distance / time of the rows on screen
   gpsPageLoop();
   static uint32_t rateAt = 0, rateCount = 0;     // packets per second for the LINK page
   if (now - rateAt >= 1000) { rxRate = (rxCount - rateCount) * 1000.0f / (now - rateAt); rateCount = rxCount; rateAt = now; }
   histSample(now);                               // Ride charts: history of every chart value
+  battLoop(now);                                 // CYD battery: IO35 every 0.5 s
+#if BATT_RUNTEST
+  runLoop(now);                                  // battery runtime test: save time + volts every minute
+#endif
   backlightUpdate();                             // theme for day / night, brightness, dim and off when idle
-  static uint32_t tDraw = 0;
-  if (now - tDraw >= 90 && !screenOff) { tDraw = now; drawAll(); }
+  if (frameDue) {
+    tDraw = now; tDrawNow = false;
+    uint32_t t0 = millis();
+    drawAll();
+    if (page == 3) {                             // MAP: frame timing in the log every 5 s (smoothness checks)
+      static uint32_t at = 0, n = 0, sum = 0, mx = 0;
+      uint32_t ms = millis() - t0;
+      n++; sum += ms; mx = max(mx, ms);
+      if (now - at >= 5000) {
+        if (at) Serial.printf("map frames %lu/5s, draw avg %lu max %lu ms, map reads %lu ms\n", (unsigned long)n, (unsigned long)(sum / n), (unsigned long)mx, (unsigned long)mapReadMs);
+        at = now; n = sum = mx = 0; mapReadMs = 0;
+      }
+    }
+  }
 
   static uint32_t lastLog = 0;
   if (now - lastLog > 10000) {
     lastLog = now;
-    Serial.printf("wifi %d link %d ecu %d rpm %.0f page %d heap %u\n", WiFi.status(), now - lastGood < STALE_MS, val.ecu, val.rpm, page, ESP.getFreeHeap());
+    Serial.printf("wifi %d link %d ecu %d rpm %.0f page %d heap %u batt %.2fV %d%% (pin %.2fV)\n", WiFi.status(), now - lastGood < STALE_MS, val.ecu, val.rpm, page, ESP.getFreeHeap(), battV, battPct, battRaw);
   }
 }

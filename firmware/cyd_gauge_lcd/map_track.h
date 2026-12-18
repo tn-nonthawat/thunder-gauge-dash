@@ -1,9 +1,9 @@
 #pragma once
 // MAP tab and track log (included from cyd_gauge_lcd.ino after its drawing helpers).
-// Map: north-up road map at zoom 13, 14 or 15 (tap the scale bar to switch, remembered) from the Dragon Radar tiles on the SD card (/map/<z>/<x>/<y>.bin, 256 x 256
+// Map: road map (heading up or north up, SETTINGS > LOOK > MAP TURNS) at zoom 13, 14 or 15 (tap the scale bar to switch, remembered) from the Dragon Radar tiles on the SD card (/map/<z>/<x>/<y>.bin, 256 x 256
 // bytes, format 2: bits 4+2 = road class, bits 7-5 = hill shade, bit 3 = no data), the GPS position from the
-// gauge and the trail ridden since power-on. The map stays put while the marker moves, and is re-read from the
-// card when the marker gets near its edge.
+// gauge and the trail ridden since power-on. The bike stays in the middle: as it moves, the strips of map that
+// come in are read from the card.
 // Track log: switched on/off by tapping the REC chip on the map (remembered across power-offs). While on, with a
 // GPS fix the ride is written to /track/<YYYY-MM-DD_HHMM>.gpx (Thai time) on the SD card, a new file per start,
 // one point per 10 m moved, saved every 30 s (a sudden power cut loses at most that). The files are standard GPX,
@@ -18,6 +18,12 @@ bool mapZOk[Z_MAX + 1] = {};                      // which zoom folders the card
 bool mapOver15 = false;                            // no /map/15: zoom 15 = the zoom 14 map shown 2x (as Dragon Radar's "Z14 x2")
 static bool zoomUsable(int z) { return z >= Z_MIN && z <= Z_MAX && (mapZOk[z] || (z == 15 && mapOver15)); }
 const int MAP_Y0 = HEAD_H, MAP_W = SW, MAP_H = TAB_Y - HEAD_H;   // screen area of the map: 240 x 256 (ECU values float on it)
+const size_t MAP_BYTES = (size_t)SW * SH;        // room for the full-screen map (240 x 320)
+uint32_t mapReadMs = 0;                          // time spent reading the map from the card (frame timing log)
+bool mapBig = false;                             // MAP: tapped to the whole screen
+// the map turns with the bike (SETTINGS > LOOK > MAP TURNS), except full screen: north up there, so the whole
+// screen is filled (a turned map only reaches a circle of it)
+static inline bool mapTurns() { return mapHeadUp && !mapBig; }
 uint8_t *mapBuf = nullptr;                       // mapBW x mapBH map bytes, top-left = (mapOX, mapOY) at zoom mapZ
 // FULL draws the buffer 1:1 (240 x 256); SPLIT / PANEL keep the bike in the middle of a 240-wide view, so there the
 // same 61 KB is laid out 320 x 192: 40 px spare at each side, no black edge while the bike moves before a re-read
@@ -29,6 +35,29 @@ void replayDraw();
 void replayLabel(char *b, size_t n);
 struct MapView { int x, y, w, h; };            // a map area on screen (SPLIT / PANEL / replay)
 void replayRoute(const MapView &v, double ox, double oy);
+// HEADING UP (SETTINGS > LOOK > MAP TURNS): the map is kept as a square round the bike (276 x 276 fits in
+// MAP_BYTES) and drawn turned so the way the bike goes points up; past the square's reach (the far corners of
+// the bigger views) is background. North-up screen points are turned with rotPt() while rotOn.
+const int ROT_B = 276;
+float mapRot = 0;                                 // the angle the map is drawn at (deg from north), eased toward the course
+bool rotOn = false;
+float rotCx = 0, rotCy = 0, rotC = 1, rotS = 0;
+static inline void rotPt(float &x, float &y) {
+  if (!rotOn) return;
+  float dx = x - rotCx, dy = y - rotCy;
+  x = rotCx + dx * rotC + dy * rotS; y = rotCy - dx * rotS + dy * rotC;
+}
+// the buffer's size for the view shown now; the bike is kept in its middle (mapTrackLoop re-reads as it moves)
+static void mapWant(int &W, int &H) {
+  if (mapTurns()) { W = H = ROT_B; return; }
+  if (mapBig) { W = SW; H = SH; return; }                     // full screen 240 x 320: the whole buffer
+  if (mapLayout == 0) { W = 264; H = 280; return; }            // FULL 240 x 256 + 12 px each side
+  W = 320; H = MAP_W * MAP_H / W;                              // SPLIT / PANEL: 320 x 192
+}
+static void rotBegin(float cx, float cy) {
+  rotOn = mapTurns(); rotCx = cx; rotCy = cy;
+  float a = mapRot * DEG_TO_RAD; rotC = cosf(a); rotS = sinf(a);
+}
 int32_t mapOX = 0, mapOY = 0;
 bool mapLoaded = false, sdOk = false, mapOk = false;
 uint32_t sdHz = 0;                                // SD clock in use
@@ -93,8 +122,12 @@ void mapFindCentre() {   // from setSim(): scanning the folders takes ~10 s on a
   Serial.printf("map centre %.5f, %.5f (zoom %d)\n", simLat0, simLon0, z);
 }
 
+void mapBgStart();
+void trailAlloc();
 bool mapBegin() {
-  mapBuf = (uint8_t *)malloc((size_t)MAP_W * MAP_H);
+  mapBuf = (uint8_t *)malloc(MAP_BYTES);
+  mapBgStart();                                   // now, while the heap is in large blocks
+  trailAlloc();
   SPI.begin(18, 19, 23, PIN_SD_CS);
   // SD clock: 40 MHz reads the map about twice as fast as 20; a card that does not start at 40 (or cannot read
   // its own map file there) gets 20 MHz
@@ -137,8 +170,11 @@ bool mapBegin() {
 // Zoom 15 without /map/15: from the zoom 14 tiles, every zoom 14 pixel becomes 2 x 2 pixels.
 static uint8_t mapChunk[16 * TILE];
 // read map pixels [ax0, ax1) x [ay0, ay1) (zoom mapZ, inside the buffer) from the card; clears them first
-static void mapLoadRect(int32_t ax0, int32_t ay0, int32_t ax1, int32_t ay1) {
+static void mapClearRect(int32_t ax0, int32_t ay0, int32_t ax1, int32_t ay1) {
   for (int32_t y = ay0; y < ay1; y++) memset(mapBuf + (size_t)(y - mapOY) * mapBW + (ax0 - mapOX), 0x08, ax1 - ax0);
+}
+static void mapLoadRect(int32_t ax0, int32_t ay0, int32_t ax1, int32_t ay1, bool clear = true) {
+  if (clear) for (int32_t y = ay0; y < ay1; y++) memset(mapBuf + (size_t)(y - mapOY) * mapBW + (ax0 - mapOX), 0x08, ax1 - ax0);
   const bool x2 = mapZ == 15 && !mapZOk[15] && mapOver15;
   const int z = x2 ? 14 : mapZ, sh = x2 ? 1 : 0;
   // the rectangle in the pixels of the tiles that are read (half size for x2)
@@ -177,13 +213,36 @@ static void mapLoadRect(int32_t ax0, int32_t ay0, int32_t ax1, int32_t ay1) {
       f.close();
     }
 }
-static int mapLoadedZ = -1, mapLoadedW = 0;        // zoom and layout of what is in mapBuf
+static int mapLoadedZ = -1, mapLoadedW = 0, mapLoadedH = 0;        // zoom and layout of what is in mapBuf
+// The strips that come in as the bike moves are read from the card on the other core (a task), so the screen
+// keeps drawing meanwhile: the strips are at the buffer's edge, outside what is shown (most of all heading up).
+// While it reads, nothing else may move the buffer, change the zoom or free it: mapBgWait() first.
+static TaskHandle_t mapBgTask = nullptr;
+volatile bool mapBgBusy = false;
+static int32_t mapBgR[2][4];
+static int mapBgN = 0;
+static void mapBgLoop(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    uint32_t t0 = millis();
+    for (int i = 0; i < mapBgN; i++) mapLoadRect(mapBgR[i][0], mapBgR[i][1], mapBgR[i][2], mapBgR[i][3], false);
+    mapReadMs += millis() - t0;
+    mapBgBusy = false;
+  }
+}
+void mapBgWait() { while (mapBgBusy) vTaskDelay(1); }
+void mapBgStart() {
+  if (!mapBgTask) xTaskCreatePinnedToCore(mapBgLoop, "mapbg", 4096, nullptr, 1, &mapBgTask, 0);
+  Serial.printf("map task %s\n", mapBgTask ? "ok" : "FAILED (strips read in the loop)");
+}
 void mapLoad(double px, double py) {
+  mapBgWait();
   uint32_t t0 = millis();
-  int W = mapLayout ? 320 : MAP_W, H = MAP_W * MAP_H / W;
+  int W, H;
+  mapWant(W, H);
   int32_t nOX = (int32_t)px - W / 2, nOY = (int32_t)py - H / 2;
   int32_t dx = nOX - mapOX, dy = nOY - mapOY;
-  bool shift = mapLoaded && mapLoadedZ == mapZ && mapLoadedW == W && labs(dx) < W / 2 && labs(dy) < H / 2;
+  bool shift = mapLoaded && mapLoadedZ == mapZ && mapLoadedW == W && mapLoadedH == H && labs(dx) < W / 2 && labs(dy) < H / 2;
   mapBW = W; mapBH = H;
   if (!shift) {
     mapOX = nOX; mapOY = nOY;
@@ -194,14 +253,21 @@ void mapLoad(double px, double py) {
     if (dy >= 0) { for (int r = 0; r + dy < H; r++) memmove(mapBuf + (size_t)r * W + dstX, mapBuf + (size_t)(r + dy) * W + srcX, n); }
     else { for (int r = H - 1; r + dy >= 0; r--) memmove(mapBuf + (size_t)r * W + dstX, mapBuf + (size_t)(r + dy) * W + srcX, n); }
     mapOX = nOX; mapOY = nOY;
-    // then read the strips that came into view
-    if (dx > 0) mapLoadRect(nOX + W - dx, nOY, nOX + W, nOY + H);
-    else if (dx < 0) mapLoadRect(nOX, nOY, nOX - dx, nOY + H);
-    if (dy > 0) mapLoadRect(nOX, nOY + H - dy, nOX + W, nOY + H);
-    else if (dy < 0) mapLoadRect(nOX, nOY, nOX + W, nOY - dy);
+    // then the strips that came into view: cleared now, read on the other core (here if there is no task)
+    int32_t r[2][4]; int k = 0;
+    if (dx > 0) { int32_t a[4] = {nOX + W - dx, nOY, nOX + W, nOY + H}; memcpy(r[k++], a, sizeof a); }
+    else if (dx < 0) { int32_t a[4] = {nOX, nOY, nOX - dx, nOY + H}; memcpy(r[k++], a, sizeof a); }
+    if (dy > 0) { int32_t a[4] = {nOX, nOY + H - dy, nOX + W, nOY + H}; memcpy(r[k++], a, sizeof a); }
+    else if (dy < 0) { int32_t a[4] = {nOX, nOY, nOX + W, nOY - dy}; memcpy(r[k++], a, sizeof a); }
+    for (int i = 0; i < k; i++) mapClearRect(r[i][0], r[i][1], r[i][2], r[i][3]);
+    if (mapBgTask && k) {
+      memcpy(mapBgR, r, sizeof r); mapBgN = k; mapBgBusy = true;
+      xTaskNotifyGive(mapBgTask);
+    } else for (int i = 0; i < k; i++) mapLoadRect(r[i][0], r[i][1], r[i][2], r[i][3], false);
   }
-  mapLoadedZ = mapZ; mapLoadedW = W; mapLoaded = true;
+  mapLoadedZ = mapZ; mapLoadedW = W; mapLoadedH = H; mapLoaded = true;
   uint32_t ms = millis() - t0;
+  if (!shift) mapReadMs += ms;                       // strips: counted by the task
   static uint32_t logAt = 0;
   if (!shift || millis() - logAt > 5000) {          // timing, not on every strip
     logAt = millis();
@@ -213,7 +279,26 @@ void mapLoad(double px, double py) {
 bool havePos = false;                            // a fix since power-on (the last position stays on the map)
 double posLat = 0, posLon = 0;
 const int TRAIL_N = 1500;                        // last ~15 km at one point per 10 m
-int32_t trailX[TRAIL_N], trailY[TRAIL_N];
+// in IRAM (32-bit reads / writes only: element by element), which ordinary malloc cannot use: 12 KB less of the
+// scarce 8-bit memory, which the SD library needs for every open file (mapBegin)
+int32_t *trailX = nullptr, *trailY = nullptr;
+// memory for 32-bit-only data: IRAM-only (below 0x400A0000; above it is DRAM seen from the instruction side), else
+// ordinary memory
+void *mallocIram(size_t n) {
+  void *p = heap_caps_malloc(n, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+  if (p && !((uint32_t)p >= 0x40070000 && (uint32_t)p < 0x400A0000)) { free(p); p = nullptr; }
+  return p;
+}
+void trailAlloc() {
+  trailX = (int32_t *)mallocIram(TRAIL_N * sizeof(int32_t));
+  trailY = (int32_t *)mallocIram(TRAIL_N * sizeof(int32_t));
+  if (!trailX || !trailY) {                         // no IRAM: ordinary memory
+    free(trailX); free(trailY);
+    trailX = (int32_t *)malloc(TRAIL_N * sizeof(int32_t)); trailY = (int32_t *)malloc(TRAIL_N * sizeof(int32_t));
+    if (!trailX || !trailY) { free(trailX); free(trailY); trailX = trailY = nullptr; }
+  }
+  Serial.printf("trail at %p %p\n", trailX, trailY);
+}
 int trailHead = 0, trailCount = 0;
 char trkPath[40] = "";
 bool recOn = false;                             // REC switch (tap the chip)
@@ -324,9 +409,11 @@ void trackPoint(double lat, double lon, uint32_t utc, uint32_t date) {
     if (recOn && !demo) trkKm += m / 1000;
   }
   trkLat = lat; trkLon = lon;
-  trailX[trailHead] = (int32_t)px; trailY[trailHead] = (int32_t)py;
-  trailHead = (trailHead + 1) % TRAIL_N;
-  if (trailCount < TRAIL_N) trailCount++;
+  if (trailX) {
+    trailX[trailHead] = (int32_t)px; trailY[trailHead] = (int32_t)py;
+    trailHead = (trailHead + 1) % TRAIL_N;
+    if (trailCount < TRAIL_N) trailCount++;
+  }
   trkPoints++;
   if (!recOn || !sdOk || trkErr || !date) return;   // the trail on the map runs anyway, the file only with REC on
   int Y, M, D, h, mi, s;
@@ -371,6 +458,7 @@ void mapSetZoom(int z) {
   for (int i = 0; i < 3; i++, z = z >= Z_MAX ? Z_MIN : z + 1)
     if (zoomUsable(z)) break;
   if (!zoomUsable(z)) return;
+  mapBgWait();
   mapZ = z; mapLoaded = false;
 }
 void mapZoomNext() {
@@ -400,13 +488,23 @@ void mapTrackLoop(uint32_t now) {
   ecuLog(now);
   if ((trkPend.length() || ecuN) && (now - trkFlushAt >= 30000 || trkPend.length() > 3000)) { trackFlush(); trkFlushAt = now; }
   if (replayOn) replayLoop(now);
+  {                                              // heading up: ease the map's angle toward the course while moving
+    static uint32_t rotAt = 0;
+    float dt = min(1.0f, (now - rotAt) / 1000.0f); rotAt = now;
+    const Values &vv = replayOn ? rpVal : val;
+    if (vv.fix && !isnan(vv.speed) && vv.speed > 3) {
+      float d = fmodf(vv.course - mapRot + 540, 360) - 180;
+      mapRot = fmodf(mapRot + d * min(1.0f, dt * 3) + 360, 360);
+    }
+  }
   if (page == 3 && mapOk && mapBuf && (havePos || replayOn)) {
     double px, py;
     if (replayOn) latLonToPx(rpVal.lat, rpVal.lon, px, py); else latLonToPx(posLat, posLon, px, py);
-    // SPLIT / PANEL keep the bike in the middle of a smaller view: re-read sooner so the view stays inside mapBuf
-    double lx = mapLayout ? 36 : 60, ly = mapLayout ? 26 : 80;
-    if (!mapLoaded || (mapLayout != 0) != (mapBW != MAP_W) ||
-        fabs(px - (mapOX + mapBW / 2)) > lx || fabs(py - (mapOY + mapBH / 2)) > ly) mapLoad(px, py);
+    // the bike stays in the middle of every view: re-read (only the strips that came in) once it is a few px off
+    int W, H; mapWant(W, H);
+    double lim = mapTurns() ? (mapLayout ? 8 : 14) : mapBig ? 4 : mapLayout ? 26 : 12;   // heading up in SPLIT / PANEL: sooner, so the corners stay filled
+    if (!mapLoaded || mapBW != W || mapBH != H) mapLoad(px, py);
+    else if (!mapBgBusy && (fabs(px - (mapOX + W / 2)) > lim || fabs(py - (mapOY + H / 2)) > lim)) mapLoad(px, py);   // not while the last strips are read
   }
 }
 
@@ -493,22 +591,87 @@ void chip(int x, int y, int w, const char *t, uint16_t fg, int align) {
   DRR(lx, y, w, 15, 4, C_BORD);
   txt(u8g2_font_helvB08_tr, fg, t, lx + w / 2, y + 11, 0);
 }
+static bool clipLine(float &x0, float &y0, float &x1, float &y1, const MapView &v);
+// the buffer drawn turned by mapRot (heading up) or straight (north up), map point (px, py) at screen (cx, cy); outside the square = background
+static void blitRot(const MapView &v, double px, double py, int cx, int cy) {
+  if (!mapLoaded) return;
+  float a = mapTurns() ? mapRot * DEG_TO_RAD : 0;
+  int32_t C = lroundf(cosf(a) * 65536), S = lroundf(sinf(a) * 65536);
+  int32_t bx = (int32_t)lround((px - mapOX) * 65536), by = (int32_t)lround((py - mapOY) * 65536);
+  uint16_t *fb = cv->getFramebuffer();
+  int y0 = max(v.y, OY), y1 = min(v.y + v.h, OY + BAND);
+  // the round cut is only for views whose corners the turning square cannot reach (FULL, full screen); SPLIT /
+  // PANEL fit inside it, so they are filled to the corners (a sliver past the square's edge stays background)
+  int fx = max(cx - v.x, v.x + v.w - cx), fy = max(cy - v.y, v.y + v.h - cy);
+  bool round = mapTurns() && fx * fx + fy * fy > (ROT_B / 2) * (ROT_B / 2);
+  for (int y = y0; y < y1; y++) {
+    int u = v.x - cx, w = y - cy;
+    int32_t col = bx + u * C - w * S + 32768, row = by + u * S + w * C + 32768;
+    uint16_t *dst = fb + (size_t)(y - OY) * SW + v.x;
+    // heading up: a round map (radius 120, inside the square however it is turned and with the bike up to 14 px
+    // off its middle), so the turning square's corners never show
+    int xa = 0, xb = v.w;
+    if (round) {
+      const int R = ROT_B / 2 - 18;           // re-read only every 14 px: fewer pauses for the card
+      if (w * w >= R * R) { xb = 0; } else { int hw = (int)sqrtf((float)(R * R - w * w)); xa = max(0, cx - hw - v.x); xb = min(v.w, cx + hw + 1 - v.x); }
+      for (int x = 0; x < xa; x++) dst[x] = C_BG;
+      for (int x = max(xa, xb); x < v.w; x++) dst[x] = C_BG;
+      col += xa * C; row += xa * S;
+    }
+    for (int x = xa; x < xb; x++, col += C, row += S) {
+      int c = col >> 16, r = row >> 16;
+      dst[x] = (unsigned)c < (unsigned)mapBW && (unsigned)r < (unsigned)mapBH ? mapLut[mapBuf[r * mapBW + c]] : C_BG;
+    }
+  }
+}
+// the time on the GPS clock (Thai time): now, or while replaying the time it was on that ride at that point
+static void mapClock(int x, int y) {
+  char b[12];
+  if (val.date) {
+    int Y, M, D, h, mi, sc;
+    gpsStamp(val.date, val.utc, 7, Y, M, D, h, mi, sc);
+    snprintf(b, sizeof b, "%02d:%02d:%02d", h, mi, sc);
+    chip(x, y, 0, b, C_AMBER, -1);
+  } else chip(x, y, 0, "--:--:--", C_DIM, -1);
+}
+// you are here, after the Dragon Radar's marker (smaller): a grey ring, a white dot with a black middle (blinking
+// grey without a fix) and a red arrow outside the ring along the course while moving
+static void posMarker(int cx, int cy) {
+  const uint16_t GREY = 0x8410;
+  bool fix = val.fix;
+  G->drawCircle(cx, cy - OY, 10, GREY);
+  G->drawCircle(cx, cy - OY, 9, GREY);               // 2 px: a 1 px ring is lost on the dark map
+  if (fix || (millis() / 500) % 2) {
+    FC(cx, cy, 5, C_WHITE);
+    FC(cx, cy, 3, fix ? 0x0000 : GREY);              // black (not C_BG: that follows the theme)
+  }
+  if (fix && !isnan(val.speed) && val.speed > 3) {
+    float a = (val.course - (rotOn ? mapRot : 0)) * DEG_TO_RAD, sx = sinf(a), sy = -cosf(a);
+    float wx = -sy * 4.5f, wy = sx * 4.5f;
+    tri(cx + sx * 18, cy + sy * 18, cx + sx * 11 + wx, cy + sy * 11 + wy, cx + sx * 11 - wx, cy + sy * 11 - wy, C_RED);
+  }
+}
+// heading up: a small compass, red needle = north
+static void northMark(int x, int y) {
+  if (!rotOn) return;
+  float nx = -rotS, ny = -rotC, qx = -ny * 4, qy = nx * 4;
+  FC(x, y, 12, C_BORD); FC(x, y, 11, C_BG);
+  tri(x + nx * 9, y + ny * 9, x + qx, y + qy, x - qx, y - qy, C_RED);
+  tri(x - nx * 9, y - ny * 9, x + qx, y + qy, x - qx, y - qy, C_DIM);
+}
 void mapFull() {
-  const int cx = MAP_W / 2, cy = MAP_Y0 + MAP_H / 2;
+  const bool big = mapBig;                         // full screen (also while replaying)
+  const int Y0 = big ? 0 : MAP_Y0, MH = big ? SH : MAP_H, YB = big ? SH : TAB_Y;   // big: the whole screen
+  const int cx = MAP_W / 2, cy = Y0 + MH / 2;
   if (!mapOk || !mapBuf) {
     txt(u8g2_font_helvB12_tr, C_TITLE, !sdOk ? "NO SD CARD" : "NO MAP ON SD", cx, cy - 4, 0);
     txt(u8g2_font_helvB08_tr, C_DIM, "needs /map/13-15 (Dragon Radar tiles)", cx, cy + 14, 0);
-  } else if (mapLoaded && mapBW == MAP_W) {
-    uint16_t *fb = cv->getFramebuffer();
-    int y0 = max(MAP_Y0, OY), y1 = min(MAP_Y0 + MAP_H, OY + BAND);
-    for (int y = y0; y < y1; y++) {
-      const uint8_t *src = mapBuf + (size_t)(y - MAP_Y0) * MAP_W;
-      uint16_t *dst = fb + (size_t)(y - OY) * SW;
-      for (int x = 0; x < MAP_W; x++) dst[x] = mapLut[src[x]];
-    }
+  } else if (havePos) {
+    double px, py; latLonToPx(posLat, posLon, px, py);
+    blitRot({0, Y0, MAP_W, MH}, px, py, cx, cy);
   }
   if (!havePos) {
-    ecuChips();
+    if (!big) ecuChips();
     if (mapOk) {
       txt(u8g2_font_helvB12_tr, C_TITLE, "WAITING FOR GPS", cx, cy - 4, 0);
       char b[24]; snprintf(b, sizeof b, val.gpsSeen ? "SAT %d" : "NO GPS", val.sats);
@@ -516,45 +679,45 @@ void mapFull() {
     }
     return;
   }
+  // map pixel -> screen: the bike is at (cx, cy)
+  double px, py;
+  latLonToPx(posLat, posLon, px, py);
+  double ox = px - cx, oy = py - cy;
+  rotBegin(cx, cy);
   // trail ridden since power-on (the ride's route while replaying)
-  if (replayOn) replayRoute({0, MAP_Y0, SW, MAP_H}, mapOX, mapOY - MAP_Y0);
+  if (replayOn) replayRoute({0, Y0, SW, MH}, ox, oy);
   else for (int i = 1; i < trailCount; i++) {
     int a = (trailHead - trailCount + i - 1 + TRAIL_N) % TRAIL_N, b = (a + 1) % TRAIL_N;
     const int sh = TRAIL_Z - mapZ;
-    int x0 = (trailX[a] >> sh) - mapOX, y0 = (trailY[a] >> sh) - mapOY + MAP_Y0;
-    int x1 = (trailX[b] >> sh) - mapOX, y1 = (trailY[b] >> sh) - mapOY + MAP_Y0;
+    float fx0 = (trailX[a] >> sh) - ox, fy0 = (trailY[a] >> sh) - oy, fx1 = (trailX[b] >> sh) - ox, fy1 = (trailY[b] >> sh) - oy;
+    rotPt(fx0, fy0); rotPt(fx1, fy1);
+    if (!clipLine(fx0, fy0, fx1, fy1, {0, Y0, SW, MH})) continue;   // lines must not reach the header   // turned lines must not reach the header
+    int x0 = lroundf(fx0), y0 = lroundf(fy0), x1 = lroundf(fx1), y1 = lroundf(fy1);
     if ((x0 < -50 && x1 < -50) || (x0 > SW + 50 && x1 > SW + 50) || (y0 < -50 && y1 < -50) || (y0 > SH + 50 && y1 > SH + 50)) continue;
     G->drawLine(x0, y0 - OY, x1, y1 - OY, C_RED);
     G->drawLine(x0 + 1, y0 - OY, x1 + 1, y1 - OY, C_RED);
     G->drawLine(x0, y0 + 1 - OY, x1, y1 + 1 - OY, C_RED);
   }
   // you are here: white dot, arrow along the course while moving, grey once the fix is lost
-  double px, py;
-  latLonToPx(posLat, posLon, px, py);
-  int mx = (int)(px - mapOX), my = (int)(py - mapOY) + MAP_Y0;
-  uint16_t mc = val.fix ? C_WHITE : C_DIM;
-  if (val.fix && !isnan(val.speed) && val.speed > 3) {
-    float a = val.course * DEG_TO_RAD, s = sinf(a), c = -cosf(a);
-    tri(mx + s * 13, my + c * 13, mx - c * 6 - s * 3, my + s * 6 - c * 3, mx + c * 6 - s * 3, my - s * 6 - c * 3, C_BG);
-    tri(mx + s * 11, my + c * 11, mx - c * 5 - s * 2, my + s * 5 - c * 2, mx + c * 5 - s * 2, my - s * 5 - c * 2, mc);
-  }
-  FC(mx, my, 6, C_BG);
-  FC(mx, my, 5, mc);
-  FC(mx, my, 2, C_RED);
+  int mx = (int)(px - ox), my = (int)(py - oy);
+  posMarker(mx, my);
   // chips: log state (left), speed (right), scale bar (bottom left)
   char b[24];
   // scale bar = zoom button: 1 km at zoom 13, 500 m at 14, 200 m at 15 (all ~45-55 px in Thailand)
   int meters = mapZ == 13 ? 1000 : mapZ == 14 ? 500 : 200;
   int bar = lroundf(meters / metersPerPx(posLat));
-  int bx = 8, by = TAB_Y - 10 - (replayOn ? 28 : 0);
+  int bx = 8, by = YB - 10 - (replayOn ? 28 : 0);
   strcpy(b, mapZ == 13 ? "1 km" : mapZ == 14 ? "500 m" : "200 m");
   int bw = max(bar, txtW(u8g2_font_helvB08_tr, b));
   FRR(bx - 4, by - 16, bw + 8, 22, 4, C_BG);
   DRR(bx - 4, by - 16, bw + 8, 22, 4, C_BORD);
   FR(bx, by, bar, 3, C_TITLE); FR(bx, by - 4, 2, 7, C_TITLE); FR(bx + bar - 2, by - 4, 2, 7, C_TITLE);
   txt(u8g2_font_helvB08_tr, C_TITLE, b, bx + bw / 2, by - 5, 0);
-  osmCredit(SW / 2 + 44, TAB_Y - 4 - (replayOn ? 28 : 0));   // bottom middle, between the scale bar and the clock
-  ecuChips();
+  osmCredit(SW / 2 + 44, YB - 4 - (replayOn ? 28 : 0));   // bottom middle, between the scale bar and the clock
+  northMark(SW - 16, big ? 16 : MAP_Y0 + 22 + 4 * 18 + 14);   // top right (FULL: under the right column of chips)
+  if (big) mapClock(4, 4);                                       // FULL has its clock bottom right
+  rotOn = false;
+  if (!big) ecuChips();
 }
 
 // ---- MAP tab layouts (SETTINGS > LOOK > MAP LAYOUT): FULL = the map over the whole tab with chips (above),
@@ -578,21 +741,6 @@ static bool clipLine(float &x0, float &y0, float &x1, float &y1, const MapView &
   x0 = ax; y0 = ay; x1 = bx; y1 = by;
   return true;
 }
-// the map in a view, (px, py) (zoom mapZ pixels) in the middle; needs the wide buffer (SPLIT / PANEL / replay)
-static void blitMap(const MapView &v, double px, double py) {
-  int ox = (int)px - v.w / 2 - mapOX, oy = (int)py - v.h / 2 - mapOY;   // mapBuf column / row at the view's top left
-  if (mapLoaded && mapBW != MAP_W) {
-    uint16_t *fb = cv->getFramebuffer();
-    int y0 = max(v.y, OY), y1 = min(v.y + v.h, OY + BAND);
-    for (int y = y0; y < y1; y++) {
-      int row = oy + (y - v.y);
-      uint16_t *dst = fb + (size_t)(y - OY) * SW + v.x;
-      if (row < 0 || row >= mapBH) { for (int x = 0; x < v.w; x++) dst[x] = C_BG; continue; }
-      const uint8_t *src = mapBuf + (size_t)row * mapBW;
-      for (int x = 0; x < v.w; x++) { int col = ox + x; dst[x] = col >= 0 && col < mapBW ? mapLut[src[col]] : C_BG; }
-    }
-  }
-}
 static void drawMapView(const MapView &v) {
   const int cx = v.x + v.w / 2, cy = v.y + v.h / 2;
   if (!mapOk || !mapBuf) {
@@ -601,31 +749,27 @@ static void drawMapView(const MapView &v) {
   }
   double px = mapOX + mapBW / 2, py = mapOY + mapBH / 2;
   if (havePos) latLonToPx(posLat, posLon, px, py);
-  blitMap(v, px, py);
+  blitRot(v, px, py, cx, cy);
   if (!havePos) {
     txt(u8g2_font_helvB10_tr, C_TITLE, "WAITING FOR GPS", cx, cy + 4, 0);
     return;
   }
   // trail, clipped to the view (the ride's route while replaying)
   const int sh = TRAIL_Z - mapZ;
+  rotBegin(cx, cy);
   if (replayOn) replayRoute(v, px - cx, py - cy);
   else for (int i = 1; i < trailCount; i++) {
     int a = (trailHead - trailCount + i - 1 + TRAIL_N) % TRAIL_N, b = (a + 1) % TRAIL_N;
     float x0 = (trailX[a] >> sh) - (float)px + cx, y0 = (trailY[a] >> sh) - (float)py + cy;
     float x1 = (trailX[b] >> sh) - (float)px + cx, y1 = (trailY[b] >> sh) - (float)py + cy;
+    rotPt(x0, y0); rotPt(x1, y1);
     for (int k = 0; k < 3; k++) {
       float ax = x0 + (k == 1), ay = y0 + (k == 2), bx = x1 + (k == 1), by = y1 + (k == 2);
       if (clipLine(ax, ay, bx, by, v)) G->drawLine(lroundf(ax), lroundf(ay) - OY, lroundf(bx), lroundf(by) - OY, C_RED);
     }
   }
   // you are here, in the middle
-  uint16_t mc = val.fix ? C_WHITE : C_DIM;
-  if (val.fix && !isnan(val.speed) && val.speed > 3) {
-    float a = val.course * DEG_TO_RAD, s = sinf(a), c = -cosf(a);
-    tri(cx + s * 13, cy + c * 13, cx - c * 6 - s * 3, cy + s * 6 - c * 3, cx + c * 6 - s * 3, cy - s * 6 - c * 3, C_BG);
-    tri(cx + s * 11, cy + c * 11, cx - c * 5 - s * 2, cy + s * 5 - c * 2, cx + c * 5 - s * 2, cy - s * 5 - c * 2, mc);
-  }
-  FC(cx, cy, 6, C_BG); FC(cx, cy, 5, mc); FC(cx, cy, 2, C_RED);
+  posMarker(cx, cy);
   // scale bar = zoom button, bottom left of the view
   char b[12];
   int meters = mapZ == 13 ? 1000 : mapZ == 14 ? 500 : 200;
@@ -638,6 +782,11 @@ static void drawMapView(const MapView &v) {
   txt(u8g2_font_helvB08_tr, C_SEG_HI, b, bx + bw / 2, by - 5, 0);
   zoomX0 = bx - 8; zoomY0 = by - 22; zoomX1 = bx + bw + 12; zoomY1 = by + 8;
   osmCredit(v.x + v.w - 3, v.y + v.h - 3 - (replayOn ? 26 : 0));   // bottom right of the view
+  // top corners of the map: clock left, compass right (SPLIT: under REC and the mode pill)
+  int top = v.y + 4 + (mapLayout == 1 ? 22 : 0);
+  mapClock(v.x + 4, top);
+  northMark(v.x + v.w - 16, top + 12);
+  rotOn = false;
 }
 static void modePill(int x, int y, int w) {     // injection mode: coloured pill, framed "INJ -" while the ECU is silent
   bool on = val.ecu;
@@ -759,8 +908,16 @@ bool mapRecHit(int x, int y) {
   return x < 130 && y >= REC_Y - 16 && y < REC_Y + 16;
 }
 
+// a tap on the map itself (not a chip, the scale bar or REC / TRIPS, which are checked before): whole screen
+bool mapAreaHit(int x, int y) {
+  if (page != 3 || replayOn || !mapOk) return false;
+  if (mapLayout == 0) return y >= MAP_Y0 && y < TAB_Y - 6;
+  MapView v = mapView();
+  return x >= v.x && x < v.x + v.w && y >= v.y && y < v.y + v.h;
+}
 void pageMap() {
   if (replayOn) replayDraw();
+  else if (mapBig) mapFull();
   else if (mapLayout == 1) mapSplit();
   else if (mapLayout == 2) mapPanel();
   else mapFull();

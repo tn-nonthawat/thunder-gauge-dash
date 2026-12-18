@@ -47,7 +47,9 @@
 
 ถ้าใช้ esptool ในคอม: `esptool.py --chip esp32 write_flash 0x0 thunder-gauge-dash.bin` (กล่องเกจ: `--chip esp32c3` กับ `thunder-gauge-lite.bin`)
 
-> ไฟล์สำเร็จรูปตั้งชื่อ Wi-Fi ของเกจไว้เป็นค่าเริ่มต้น `ThunderGauge-Lite` ถ้าเคยเปลี่ยนชื่อ Wi-Fi ของกล่องเกจ ต้องแก้ `GAUGE_SSID` ใน `firmware/cyd_gauge_lcd/config.h` แล้ว build เอง (หัวข้อ 6) จอรับข้อมูลเฉพาะจากเกจที่ชื่อตรงกัน
+**แฟลชจากมือถือ Android (แอป ESPFlash + สาย OTG):** เลือกไฟล์ทีละไฟล์ ติ๊กไว้ไฟล์เดียวที่ address `0x0` ถ้าติ๊ก 2 ไฟล์ที่ `0x0` พร้อมกัน แอปจะขึ้น "Firmware overlap" และไฟล์ `thunder-gauge-lite.bin` เป็นของกล่องเกจ (ESP32-C3) ใช้กับจอ CYD ไม่ได้ ส่วนป้าย "Unknown Format" ที่ขึ้นกับ `thunder-gauge-dash.bin` เป็นเรื่องปกติ (ไฟล์รวมของ ESP32 เริ่มที่ 0x1000 ช่วงต้นไฟล์จึงว่าง) แฟลชได้ตามปกติ
+
+> **จับคู่กับกล่องเกจ:** ถ้าจอได้ยินกล่องเกจแค่ตัวเดียว จะใช้ตัวนั้นเอง ถ้าได้ยินตั้งแต่ 2 ตัวขึ้นไป หน้า PAIR จะเปิดขึ้นมาให้แตะเลือก เปลี่ยนทีหลังได้ที่ SETTINGS › GAUGE › PAIRED ไม่ต้องแก้ชื่อ Wi-Fi ในโค้ดแล้ว
 
 ### 4. ทำแผนที่ลงการ์ด SD
 
@@ -101,11 +103,13 @@ arduino-cli compile -u -p COM? firmware/cyd_gauge_lcd
 |---|---|
 | **RIDE** | แถบรอบโค้ง (แดงตั้งแต่ 9,000) รอบเครื่องตัวใหญ่ ความเร็ว GPS + จำนวนดาวเทียม อุณหภูมิเครื่อง แบต แถบคันเร่งกับหัวฉีด |
 | **SENSORS** | TPS % + แรงดันเซนเซอร์ อุณหภูมิ + แรงดันเซนเซอร์ เวลาเปิดหัวฉีด องศาจุดระเบิด O2 (สีบอกบาง/พอดี/หนา) ไบต์ fast-idle |
-| **ANALYSIS** | โหมดหัวฉีด (CLOSED / OPEN / CUT) fuel trim ปั๊มน้ำมัน เกียร์ว่าง รหัสปัญหา (อ่านอย่างเดียว) |
-| **MAP** | แผนที่ถนน (แตะมาตราส่วนเพื่อซูม 13 / 14 / 15) ตำแหน่ง เส้นทางที่ขี่ ค่า ECU ปุ่ม REC ปุ่ม TRIPS นาฬิกา เลือกได้ 3 แบบใน SETTINGS: FULL แผนที่เต็มจอ, SPLIT แผนที่ด้านบน, PANEL แผนที่ตรงกลางพร้อมการ์ดความเร็วกับรอบ |
+| **ANALYSIS** | โหมดหัวฉีด (CLOSED / OPEN / CUT) fuel trim ปั๊มน้ำมัน เกียร์ว่าง รหัสปัญหา · **ลบรหัสปัญหา:** มีรหัสขึ้นอยู่ แตะกล่อง DTC CODE (มีคำว่า CLEAR) จอถามยืนยัน (CANCEL / CLEAR) กล่องเกจลบให้เฉพาะตอน**ดับเครื่อง เปิดกุญแจ** แล้วอ่านรหัสใหม่ ถ้ายังเสียอยู่ รหัสจะกลับมา ลบได้แค่รายการรหัสในกล่อง ECU ไม่แตะโปรแกรมหรือแมพ |
+| **MAP** | แผนที่ถนน (แตะมาตราส่วนเพื่อซูม 13 / 14 / 15) ตำแหน่ง เส้นทางที่ขี่ ค่า ECU ปุ่ม REC ปุ่ม TRIPS นาฬิกา เลือกได้ 3 แบบใน SETTINGS: PANEL แผนที่ตรงกลางพร้อมการ์ดความเร็วกับรอบ (ค่าเริ่มต้น), SPLIT แผนที่ด้านบน, FULL แผนที่เต็มแท็บ |
 | **TRIPS** | กดปุ่ม TRIPS ในหน้า MAP: รายการทริปที่บันทึกไว้ (วันที่ ระยะทาง เวลา ความเร็วสูงสุด) หน้าละ 5 ทริป ปุ่ม UP / DOWN ปุ่ม DEL ลบทริป (ถามยืนยัน YES / NO) แตะทริปเพื่อเปิดรีเพลย์ |
 | **รีเพลย์** | เล่นทริปเหมือนวิดีโอในหน้าตาแบบหน้า MAP ค่า ECU (รอบ หัวฉีด องศาไฟ O2 อุณหภูมิ แบต) ขยับตามจริงตลอดทาง ปุ่ม PLAY / PAUSE / AGAIN ความเร็ว x10 / x30 / x60 / x120 แถบเลื่อนเวลา ปุ่ม EXIT |
-| **SETTINGS** | แตะโลโก้มุมซ้ายบน: **SCREEN** ธีม ความสว่าง ปรับแสงอัตโนมัติ โหมดกลางคืน คอนทราสต์ หรี่จอ / ปิดจอเมื่อไม่ใช้ โหมดจำลอง รีเซ็ต · **LOOK** หน้าตาแท็บ RIDE 7 แบบ ตัวเลข การ์ด มุม คาลิเบรตทัชสกรีน เลย์เอาต์ MAP · **ABOUT** เครดิตข้อมูลแผนที่และไลบรารี |
+| **STATS** | แตะกล่อง REPLAY ในหน้า MAP: ตัวเลขสรุปของทริปที่กำลังรีเพลย์ ระยะทาง เวลา ความเร็วสูงสุด และค่าจาก ECU ตลอดทริป |
+| **SETTINGS** | แตะโลโก้มุมซ้ายบน: **DISPLAY** ความสว่าง ปรับแสงอัตโนมัติ โหมดกลางคืน คอนทราสต์ หรี่จอ / ปิดจอเมื่อไม่ใช้ · **LOOK** ธีม หน้าตาแท็บ RIDE ตัวเลข การ์ด มุม · **MAP** เลย์เอาต์ MAP การหมุนแผนที่ ซูม บันทึกทริป · **SYSTEM** คาลิเบรตทัชสกรีน โหมดจำลอง รีเซ็ต · **AI** รุ่น AI บุคลิก คีย์ API · **GAUGE** ตั้งค่ากล่องเกจจากจอ (ประหยัดไฟ บลูทูธ Wi-Fi ของเกจ อุณหภูมิชิป รายละเอียดการเชื่อมต่อ จับคู่เกจ) · **ABOUT** เครดิตข้อมูลแผนที่และไลบรารี |
+| **ASK AI** | ปุ่มในหน้า ANALYSIS: คุยกับช่าง AI (Gemini ของ Google) เป็นภาษาไทยหรืออังกฤษ ต้องใส่คีย์ Gemini API ของตัวเองและต่อ Wi-Fi (ฮอตสปอตมือถือ) ในหน้า SETTINGS › AI ข้อมูลที่ส่งไป Google มีแค่ตัวเลขของทริปล่าสุด ค่าสดจาก ECU และคำถาม ไม่ส่งตำแหน่ง เส้นทาง ชื่อ หรือวันเวลา |
 | **GPS** | แผนภาพดาวเทียมบนท้องฟ้า fix / ดาวเทียม / HDOP / ความสูง / ความเร็ว / สูงสุด / ทิศ / เวลาไทย / พิกัด กราฟความแรงสัญญาณ |
 | **LINK** | แตะสถานะที่มุมขวาบน: ช่อง ESP-NOW, MAC ของเกจ, ความแรงสัญญาณ, จำนวนแพ็กเก็ต, ไบต์ดิบจาก ECU, การ์ด SD, หน่วยความจำ |
 
@@ -160,7 +164,9 @@ arduino-cli compile -u -p COM? firmware/cyd_gauge_lcd
   - The Dash reads zooms 13 and 14; zoom 15 is zoom 14 scaled ×2 unless `/map/15` exists.
 - **Trips:** `/track/*.gpx` plus `/track/*.ecu` (packed 20-byte records, 1 Hz) for the replay; summaries are cached in `/track_sum.txt`.
 - **Prebuilt files** in `bin/`: `thunder-gauge-dash.bin` (CYD, merged, flash at 0x0), `thunder-gauge-lite.bin` (gauge ESP32-C3, merged, 0x0), `thunder-gauge-lite-update.bin` (gauge app image for `/update`).
-- The ECU is only ever read. The Dash never talks to the ECU itself, and fault codes are never cleared.
+- The Dash never talks to the ECU itself. The gauge firmware in `bin/` reads the ECU and clears its fault-code list only on the owner's press, engine off and key on: from the phone page, or from the Dash (tap DTC CODE on ANALYSIS, confirm CLEAR; packet `TGL_DTC_CLR`, answer `TglClr`, new types so `TGL_VER` stays 3). Nothing else in the ECU is ever written.
+- **Pairing:** with one gauge in range the screen takes it; with two or more it opens PAIR. SETTINGS > GAUGE > PAIRED changes it. Gauge power settings (`TglPow`, `TGL_POW_SET`) are new packet types; `TGL_VER` stays 3.
+- **ASK AI** (optional): Gemini over the phone's hotspot, with the user's own API key (kept in NVS only). Sent: ride numbers, live values, the question. Never sent: position, track, names, date and time.
 
 ## License
 

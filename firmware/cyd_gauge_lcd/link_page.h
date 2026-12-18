@@ -27,7 +27,7 @@ void pageLink() {
 #else
   row("TYPE", WiFi.status() == WL_CONNECTED ? "Wi-Fi, connected" : "Wi-Fi, searching", C_AMBER);
 #endif
-  row("GAUGE NAME", GAUGE_SSID, C_AMBER);
+  row("GAUGE NAME", myGauge ? myGaugeName : "NOT PAIRED", myGauge ? C_AMBER : C_RED);
   if (gaugeKnown) {
     snprintf(b, sizeof b, "%02X:%02X:%02X:%02X:%02X:%02X", gaugeMac[0], gaugeMac[1], gaugeMac[2], gaugeMac[3], gaugeMac[4], gaugeMac[5]);
     row("GAUGE MAC", b, C_AMBER);
